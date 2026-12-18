@@ -3,6 +3,7 @@ import { BarList, Columns, StepLine, Scatter, OptionBar, Funnel, Heatmap, Legend
 import { questionsToCsv, questionsToPrintHtml, downloadText, openPrintWindow, safeFilename } from '../lib/questionsExport'
 import { RT_BUCKET_LABELS, scoreTicks, rtTicks, formatDuration } from '../lib/insightsFormat'
 import { StatTile, TileGrid, SectionHeader, SectionLabel, HeroSummary, SectionNav, cardStyle, QPill, QuestionBox } from './InsightUI'
+import SessionSummaryCard from './SessionSummaryCard'
 import { ChartColumn, Check, CircleCheck, Clock as ClockIcon, Download, FileText, Funnel as FunnelIcon, Hand, Hourglass, MessageSquare, Mic, Mountain, PartyPopper, Puzzle, Search, Target, Timer, Users, Zap } from 'lucide-react'
 import { Ico } from './icons'
 
@@ -57,6 +58,7 @@ export default function RoomInsights({ insights, isTeacher, isMobile, onExportRe
         meta={[room.createdAt ? new Date(room.createdAt).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : null, formatDuration(totals.durationMin), plural(totals.questions, 'poll'), plural(totals.joined, 'student')].filter(m => m && m !== '—')}
         ring={{ value: totals.overallCorrectRate, label: 'correct', color: rateBand(totals.overallCorrectRate).color }}
         highlights={highlights} />
+      {isTeacher && insights.summary && <SessionSummaryCard summary={insights.summary} isMobile={isMobile} />}
       <SectionNav isMobile={isMobile} sections={[{ id: 'res-overview', label: 'Overview' }, { id: 'res-engagement', label: 'Engagement' }, { id: 'res-questions', label: 'Questions' }, ...(heatmap && heatmap.rows.length ? [{ id: 'res-students', label: 'Students' }] : [])]} />
 
       {/* ---- overview: the download actions + the page's ONE tile row (students = everyone who joined or answered) ---- */}

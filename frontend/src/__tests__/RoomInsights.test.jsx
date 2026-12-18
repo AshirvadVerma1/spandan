@@ -125,3 +125,31 @@ describe('RoomInsights segments', () => {
     expect(screen.getByText('Manual / pasted')).toBeInTheDocument()
   })
 })
+
+describe('RoomInsights Classroom Copilot', () => {
+  const summary = {
+    strengths: [{ id: 'q1', n: 1, label: 'Q1', correctRate: 88, responses: 10 }], struggles: [{ id: 'q2', n: 2, label: 'Q2', correctRate: 21, responses: 10 }],
+    hardestQuestion: { id: 'q2', n: 2, label: 'Q2', correctRate: 21, responses: 10 }, participationHealth: { level: 'high', rate: 91, message: 'High participation.' },
+    recommendation: 'Review Q2 before moving to the next topic.'
+  }
+
+  it('shows the card between the hero and the overview when the payload has a summary', () => {
+    render(<RoomInsights insights={{ ...teacher, summary }} isTeacher isMobile={false} />)
+    const card = screen.getByTestId('session-summary')
+    expect(within(card).getByText('Review Q2 before moving to the next topic.')).toBeInTheDocument()
+    const overview = document.getElementById('res-overview')
+    expect(card.compareDocumentPosition(overview) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()   // card comes before Overview
+    expect(document.querySelector('[data-tour="results-stats"]').children).toHaveLength(8)           // existing tiles untouched
+  })
+
+  it('renders exactly as before without a summary (older payloads, students)', () => {
+    render(<RoomInsights insights={teacher} isTeacher isMobile={false} />)
+    expect(screen.queryByTestId('session-summary')).toBeNull()
+    expect(screen.queryByRole('heading', { name: 'Classroom Copilot' })).toBeNull()
+  })
+
+  it('never shows the card to a non-teacher even if a summary were present', () => {
+    render(<RoomInsights insights={{ ...teacher, summary }} isTeacher={false} isMobile={false} />)
+    expect(screen.queryByTestId('session-summary')).toBeNull()
+  })
+})

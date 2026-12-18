@@ -1,6 +1,6 @@
 import express from 'express'
-import { register, login, getUserById, checkEmailExists, updateProfile, resetOwnPassword } from '../services/authService.js'
-import { generateResetToken, verifyResetToken, resetPassword } from '../services/passwordService.js'
+import { register, login, checkEmailExists, updateProfile, resetOwnPassword } from '../services/authService.js'
+import { generateResetToken, resetPassword } from '../services/passwordService.js'
 import { sendResetPasswordEmail } from '../services/emailService.js'
 import { generateToken } from '../middleware/auth.js'
 import { validate, sendOtpSchema, verifyRegistrationSchema, loginSchema } from '../middleware/validation.js'
@@ -141,36 +141,6 @@ router.post('/accept-terms', authenticateAllowPendingTerms, async (req, res) => 
     res.json({ user })
   } catch (error) {
     res.status(500).json({ error: 'Could not record acceptance, please try again' })
-  }
-})
-
-// Research opt-out (Terms section 8): the signed-in user reads or changes ONLY their own choice. There
-// is deliberately no route that lists other users' choices; the fields are select:false on the model.
-router.get('/research-opt-out', authenticate, async (req, res) => {
-  try {
-    const user = await User.findById(req.user._id).select('+researchOptOut +researchOptOutAt').lean()
-    if (!user) return res.status(404).json({ error: 'User not found' })
-    res.json({ optedOut: !!user.researchOptOut, optedOutAt: user.researchOptOutAt || null })
-  } catch (error) {
-    res.status(500).json({ error: 'Could not load your research choice, please try again' })
-  }
-})
-
-router.put('/research-opt-out', authenticate, async (req, res) => {
-  try {
-    if (typeof req.body?.optOut !== 'boolean') {
-      return res.status(400).json({ error: 'optOut must be true or false' })
-    }
-    const optOut = req.body.optOut
-    const user = await User.findByIdAndUpdate(
-      req.user._id,
-      { $set: { researchOptOut: optOut, researchOptOutAt: optOut ? new Date() : null } },
-      { new: true }
-    ).select('+researchOptOut +researchOptOutAt').lean()
-    if (!user) return res.status(404).json({ error: 'User not found' })
-    res.json({ optedOut: !!user.researchOptOut, optedOutAt: user.researchOptOutAt || null })
-  } catch (error) {
-    res.status(500).json({ error: 'Could not save your research choice, please try again' })
   }
 })
 

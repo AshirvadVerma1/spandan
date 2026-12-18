@@ -9,6 +9,9 @@ import { checkRoomOwnership } from '../utils/roomOwnership.js'
 import { computeInsights } from '../services/insightsService.js'
 import { getInsightsBody, roomVersion } from '../services/insightsCache.js'
 import { debug } from '../utils/debug.js'
+import { isEnabled } from '../config/featureFlags.js'
+import { getAnswerQueue } from '../services/answerQueue.js'
+import { scoreAnswer } from '../services/scoring.js'
 const router = express.Router()
 
 // How many ranks are shown PUBLICLY to a student (the rest see only their own row). Must match the
@@ -147,58 +150,10 @@ router.post('/', authorize('student'), async (req, res) => {
       }
     }
 
-    // Check if answer is correct based on question type
-    let isCorrect = false
-    
-    if (question.type === 'MSQ') {
-      // MSQ: ALL correct options must be selected AND NO incorrect options selected
-      const correctIndices = question.options
-        .map((opt, idx) => opt.isCorrect ? idx : -1)
-        .filter(idx => idx !== -1)
-      
-      const selectedSet = new Set(selectedOptions)
-      const correctSet = new Set(correctIndices)
-      
-      // Check all correct are selected AND no incorrect selected
-      const allCorrectSelected = correctIndices.every(idx => selectedSet.has(idx))
-      const noIncorrectSelected = selectedOptions.every(idx => correctSet.has(idx))
-      
-      isCorrect = allCorrectSelected && noIncorrectSelected
-    } else {
-      // MCQ/TF: Single correct answer
-      const selectedOptionData = question.options[selectedOptions[0]]
-      isCorrect = selectedOptionData?.isCorrect || false
-    }
-    
-    // Time-decay points calculation
-    // Formula: earnedPoints = isCorrect ? maxPoints × max(0.1, (tta - respTime) / tta) : 0
-    // Minimum 10% of max points for correct answers (even if time runs out)
-    const maxPoints = question.points || 100
-    const tta = question.timeToAnswer || 30
-
-    // Guard 1 (input validation): responseTime is client-supplied. A genuine value is
-    // `tta - timeLeft` and therefore always falls within [0, tta]. Anything outside that range
-    // is forged or untrusted (e.g. a negative value crafted to inflate the score), so we treat it
-    // as the slowest possible answer (respTime = tta -> 10% floor for a correct answer). Honest
-    // clients keep their fair, receipt-based timing; a forged value can never earn a bonus.
-    // NOTE: we intentionally do NOT clamp a negative to 0 — that would award full (max) points.
-    const rawRespTime = Number(responseTime)
-    const respTime = (Number.isFinite(rawRespTime) && rawRespTime >= 0 && rawRespTime <= tta)
-      ? rawRespTime
-      : tta
-    let points = 0
-
-    if (isCorrect) {
-      const timeRemaining = Math.max(0, tta - respTime)
-      const timeDecayFactor = Math.max(0.1, timeRemaining / tta) // Minimum 10% even if slow
-      points = Math.round(maxPoints * timeDecayFactor)
-    }
-    // Incorrect answers get 0 points
-
-    // Guard 2 (defense in depth): a single answer can never be worth more than the question's
-    // configured max points, nor go below 0 — regardless of the decay factor or any future change
-    // upstream. This hard-caps the stored score to the valid [0, maxPoints] range.
-    points = Math.max(0, Math.min(points, maxPoints))
+    // Scoring lives in services/scoring.js (shared with the block batch route, PR-3). The formula and
+    // both guards are unchanged: points = maxPoints x max(0.1, timeLeft/tta) for a correct answer,
+    // an out-of-range client time counts as the slowest answer, and points stay within [0, maxPoints].
+    const { isCorrect, respTime, points } = scoreAnswer({ question, selectedOptions, responseTime })
 
     const responseData = {
       roomId,
@@ -218,7 +173,29 @@ router.post('/', authorize('student'), async (req, res) => {
     // duplicate is dropped there rather than returned as a 409. Points are already computed above
     // and returned to the student immediately in BOTH paths.
     let savedResponse = responseData
-    if (isBatchEnabled()) {
+    // PR-2 — durable queue path (flag ANSWER_QUEUE, needs Redis). Fails OPEN: flag off, Redis not
+    // ready or an enqueue error all fall through to the legacy save below, unchanged. Above the
+    // high-water mark the server answers 503 + Retry-After ("busy") instead of hanging.
+    let queued = false
+    if (isEnabled('answerQueue', { roomId })) {
+      try {
+        const q = await getAnswerQueue()
+        if (q) {
+          const bp = await q.checkBackpressure()
+          if (!bp.ok) {
+            res.set('Retry-After', String(bp.retryAfterSec))
+            return res.status(503).json({ success: false, error: 'busy', retryAfterSec: bp.retryAfterSec })
+          }
+          await q.enqueue(responseData)
+          queued = true
+        }
+      } catch (qErr) {
+        console.error('[answer-queue] enqueue failed — using direct save:', qErr?.message)
+      }
+    }
+    if (queued) {
+      // saved asynchronously by the worker; the unique index drops a repeat exactly as the legacy path would
+    } else if (isBatchEnabled()) {
       await bufferResponse(responseData)
     } else {
       const response = new Response(responseData)
@@ -261,7 +238,8 @@ router.post('/', authorize('student'), async (req, res) => {
       success: true,
       response: safeResponse,
       rank: rankInfo.rank ?? null,
-      totalParticipants: rankInfo.totalParticipants ?? null
+      totalParticipants: rankInfo.totalParticipants ?? null,
+      ...(queued ? { queued: true } : {})
     })
   } catch (error) {
     console.error('Error saving response:', error)

@@ -1,5 +1,4 @@
 import { API_URL } from '../config.js'
-import api from '../lib/api'
 import useAuthStore from '../stores/authStore.js'
 
 // Get available AI providers
@@ -22,8 +21,8 @@ export const requestQuestionGeneration = async (transcript, config, opts = {}) =
   const token = useAuthStore.getState().token
   const authHeader = { 'Authorization': `Bearer ${token}` }
   const { signal } = opts
-  const pollIntervalMs = opts.pollIntervalMs || 2500
-  const maxWaitMs = opts.maxWaitMs || 6 * 60 * 1000
+  const pollIntervalMs = opts.pollIntervalMs || 700
+  const maxWaitMs = opts.maxWaitMs || 20 * 60 * 1000
 
   const res = await fetch(`${API_URL}/questions/generate`, {
     method: 'POST',
@@ -80,18 +79,4 @@ export const fetchAllRoomQuestions = async (roomId) => {
     all = all.concat(d.questions || [])
   }
   return all
-}
-
-// Log the teacher's review of generated questions (rejected / skipped; approvals ride on POST /questions).
-// Fire-and-forget: never awaited by the review flow and never throws. keepalive lets the request finish
-// even if the page is closing.
-export const logQuestionReviews = (roomId, entries) => {
-  if (!roomId || !Array.isArray(entries) || entries.length === 0) return
-  const token = useAuthStore.getState().token
-  fetch(`${API_URL}/questions/reviews`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
-    body: JSON.stringify({ roomId, entries }),
-    keepalive: true
-  }).catch((err) => console.error('[review-log] failed to log question reviews:', err))
 }

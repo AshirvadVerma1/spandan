@@ -28,6 +28,8 @@ const roomSchema = new mongoose.Schema({
     type: mongoose.Schema.Types.ObjectId,
     ref: 'Question'
   },
+  // When currentQuestion was launched; lets a student whose socket dropped recover the live question.
+  currentQuestionAt: { type: Date, default: null },
   settings: {
     allowLateJoin: { type: Boolean, default: true },
     showResultsImmediately: { type: Boolean, default: true },

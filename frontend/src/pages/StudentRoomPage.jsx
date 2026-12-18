@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react'
+import React, { useState, useEffect, useRef, useCallback } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
 import useAuthStore from '../stores/authStore'
 import useSocketStore from '../stores/socketStore'
@@ -11,6 +11,11 @@ import SoundToggle from '../components/SoundToggle'
 import YouTubeVideo, { extractYouTubeId } from '../components/YouTubeVideo'
 import useIsMobile from '../hooks/useIsMobile'
 import { API_URL } from '../config.js'
+import { postWithRetry } from '../lib/postWithRetry.js'
+import useFeatures from '../hooks/useFeatures.js'
+import useOneGo from '../hooks/useOneGo.js'
+import OneGoRunner from '../components/OneGoRunner.jsx'
+import ActivitiesCard from '../components/ActivitiesCard.jsx'
 import { installUnlockOnInteraction, playStudentQuestion, unlockAudio } from '../lib/sounds'
 import { Bell, Check, CircleCheck, Clapperboard, ClipboardList, Hourglass, Lightbulb, Mic, TriangleAlert, Trophy, X } from 'lucide-react'
 import { Ico } from '../components/icons'
@@ -33,6 +38,8 @@ function StudentRoomPage() {
   const [isLoading, setIsLoading] = useState(true)
   const [error, setError] = useState('')
   const [currentQuestion, setCurrentQuestion] = useState(null)
+  const currentQuestionRef = useRef(null)
+  const pastResponsesRef = useRef([])
   const [selectedOptions, setSelectedOptions] = useState([]) // Array for MSQ support
   const [submitted, setSubmitted] = useState(false)
   const [hasAnsweredPoll, setHasAnsweredPoll] = useState(false) // Track if student has answered at least one poll
@@ -40,7 +47,32 @@ function StudentRoomPage() {
   const [results, setResults] = useState(null)
   // Past responses loaded from MongoDB - no sessionStorage needed
   const [pastResponses, setPastResponses] = useState([])
+  useEffect(() => { pastResponsesRef.current = pastResponses }, [pastResponses])
+  useEffect(() => { currentQuestionRef.current = currentQuestion }, [currentQuestion])
+  const readAnsweredIds = () => pastResponsesRef.current.filter(q => q.answered).map(q => String(q._id || q.questionId || q.id))
   const [sessionEnded, setSessionEnded] = useState(false) // room ended → show interstitial while we stagger navigation
+  // One Go (flagged by the server). With ONE_GO off these are inert (no requests) and the page is as before.
+  const features = useFeatures(room?._id)
+  const oneGo = useOneGo({ roomId: room?._id, socket, enabled: !!features.oneGo })
+  const activeSet = oneGo.set && oneGo.set.phase !== 'closed' ? oneGo.set : null
+
+  // A set is "completed" once this student pressed Final Submit (remembered on this device) or the
+  // server already holds all of their answers. The runner stays on screen until it has shown
+  // "Quiz Completed" and redirected, so it is pinned by id instead of following the server data.
+  const doneKey = `spandan.onego.done.${user?._id}`
+  const readDone = () => { try { return JSON.parse(localStorage.getItem(doneKey) || '[]') } catch { return [] } }
+  const [, setDoneTick] = useState(0)
+  const [runnerSetId, setRunnerSetId] = useState(null)
+  const setCompleted = !!activeSet && (readDone().includes(activeSet.setId) || (activeSet.answeredQuestionIds || []).length >= activeSet.questionIds.length)
+  useEffect(() => {
+    if (activeSet && !setCompleted && runnerSetId !== activeSet.setId) setRunnerSetId(activeSet.setId)
+  }, [activeSet, setCompleted, runnerSetId])
+  const exitRunner = useCallback(() => {
+    const id = runnerSetId
+    if (id) { try { localStorage.setItem(doneKey, JSON.stringify([...new Set([...readDone(), id])])) } catch { /* ignore */ } }
+    setRunnerSetId(null); setDoneTick(n => n + 1); oneGo.refresh()
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [runnerSetId, doneKey, oneGo.refresh])
   const timerIntervalRef = useRef(null)
   const resultsNavTimerRef = useRef(null)
 
@@ -187,11 +219,43 @@ function StudentRoomPage() {
     // Self-heal after a socket reconnect: the store re-joins the room automatically, but a
     // question pushed WHILE we were briefly disconnected would have been missed. Re-pull the
     // room's questions so any missed one surfaces without the student manually refreshing.
+    // Also recovers the question that is live RIGHT NOW (with its real remaining time) if the broadcast was
+    // missed while disconnected / the tab was in the background.
+    const recoverLive = async () => {
+      if (!room?._id || !token || document.hidden) return
+      try {
+        const r = await fetch(`${API_URL}/questions/live?roomId=${room._id}`, { headers: { Authorization: `Bearer ${token}` } })
+        if (!r.ok) return
+        const d = await r.json()
+        if (!d.live || !d.question) return
+        const id = d.question._id
+        const cur = currentQuestionRef.current
+        if (cur && (cur._id || cur.question?._id) === id) return // already showing it
+        if (readAnsweredIds().includes(id)) return
+        if (timerIntervalRef.current) { clearInterval(timerIntervalRef.current); timerIntervalRef.current = null }
+        setCurrentQuestion({ ...d.question, timeToAnswer: d.question.timeToAnswer || 30 })
+        setSelectedOptions([]); setSubmitted(false); setTimeLeft(d.remaining)
+        timerIntervalRef.current = setInterval(() => {
+          setTimeLeft(prev => {
+            if (prev <= 1) {
+              clearInterval(timerIntervalRef.current); timerIntervalRef.current = null
+              if (room?._id && user?._id) fetchPastResponses(room._id, user._id)
+              setCurrentQuestion(null)
+              return 0
+            }
+            return prev - 1
+          })
+        }, 1000)
+      } catch (e) { /* best effort */ }
+    }
     const handleReconnect = () => {
       if (room?._id && user?._id) {
         fetchPastResponses(room._id, user._id)
       }
+      recoverLive()
     }
+    const handleVisible = () => { if (!document.hidden) recoverLive() }
+    document.addEventListener('visibilitychange', handleVisible)
 
     const handleVideoProgress = (data) => {
       const t = Number(data?.time)
@@ -234,6 +298,7 @@ function StudentRoomPage() {
       socket.off('video:resume', handleVideoResume)
       socket.off('questions:ready', handleQuestionsReady)
       socket.off('connect', handleReconnect)
+      document.removeEventListener('visibilitychange', handleVisible)
       socket.off('room:ended')
       if (resultsNavTimerRef.current) clearTimeout(resultsNavTimerRef.current)
     }
@@ -331,31 +396,17 @@ function StudentRoomPage() {
 
     if (jitterMs > 0) await new Promise(resolve => setTimeout(resolve, jitterMs))
 
-    // Save to MongoDB
-    try {
-      const saveResponse = await fetch(`${API_URL}/responses`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
-        },
-        body: JSON.stringify({
-          roomId,
-          questionId,
-          studentId,
-          selectedOptions,
-          responseTime
-        })
-      })
-      const saveData = await saveResponse.json()
-      console.log('[StudentRoom] Response saved:', saveData)
-
-      // Phase 1: the server emits the throttled leaderboard/answer-count updates itself from this
-      // authenticated POST — the client no longer emits points:update / response:submit. The
-      // leaderboard (incl. this student's own row) refreshes once per segment, not per submit.
-    } catch (err) {
-      console.error('Failed to save response:', err)
-    }
+    // PR-2 — retry with exponential backoff + full jitter (503/429/network), honouring Retry-After.
+    // 409 = already stored (first answer wins). responseTime was frozen at click time above, so a
+    // retry can never change the points.
+    const result = await postWithRetry(() => fetch(`${API_URL}/responses`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
+      body: JSON.stringify({ roomId, questionId, studentId, selectedOptions, responseTime })
+    }))
+    if (!result.ok) console.error('Failed to save response after retries:', result.reason, result.status)
+    // PR-2 S7 — a queued answer can take ~250 ms to reach MongoDB; delay the reload so the screen never shows it as missing
+    if (result.data?.queued) await new Promise(r => setTimeout(r, 600))
 
     if (roomId && studentId) {
       fetchPastResponses(roomId, studentId)
@@ -367,6 +418,16 @@ function StudentRoomPage() {
       leaveRoom(room.code, user._id)
     }
     navigate('/student')
+  }
+
+  // One Go — while a set is open it replaces the live question screen (teachers cannot launch live
+  // questions meanwhile). Without a set the normal live poll screen is shown, exactly as before.
+  if (!isLoading && activeSet && user && runnerSetId === activeSet.setId) {
+    return (
+      <div style={{ minHeight: '100vh', background: 'var(--bg-primary)', padding: 16 }}>
+        <OneGoRunner key={activeSet.setId} set={activeSet} user={user} serverNow={oneGo.serverNow} onExit={exitRunner} />
+      </div>
+    )
   }
 
   if (isLoading) {
@@ -784,6 +845,8 @@ function StudentRoomPage() {
                 </p>
               </div>
               )}
+
+              {features.oneGo && <ActivitiesCard pollCount={activeSet && !setCompleted ? 1 : 0} set={activeSet} completed={setCompleted} />}
 
               {/* Past Questions (flex) + Leaderboard (flex) */}
               <div style={{ display: 'flex', gap: '16px', flexWrap: 'wrap', width: '100%', boxSizing: 'border-box' }}>

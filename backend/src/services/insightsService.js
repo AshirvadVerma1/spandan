@@ -10,6 +10,7 @@
 // (services/insightsCache.js). computeInsights is the single-viewer wrapper over it.
 
 import { anonymizeBoard } from './anonymizeLeaderboard.js'
+import { buildSessionSummary } from './sessionSummaryService.js'
 
 const num = (v, d = 0) => (Number.isFinite(v) ? v : d)
 const round = (v, p = 1) => Math.round(v * 10 ** p) / 10 ** p
@@ -267,6 +268,9 @@ export function computeRoomInsights({ room, questions, responses, members, trans
     }
     teacher = {
       ...base,
+      // Classroom Copilot: teacher-only, derived from the numbers above (never in `base`, so students never get it).
+      // Built here (not in the route) so the cached ended-room payload carries it too.
+      summary: buildSessionSummary({ questions: questionsOut, totals }),
       questions: questionsOut.map((q) => ({ ...q, ...teacherQ.get(q.id) })),
       scores: { ...scores, students: rows.map(({ cells, ...r }) => r) },
       heatmap: { questionIds: questionsOut.map((q) => q.id), rows },

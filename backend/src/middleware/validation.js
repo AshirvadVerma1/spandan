@@ -60,9 +60,9 @@ export const roomSettingsSchema = z.object({
   timeToAnswer: z.number().int().min(0).max(300).optional(),       // seconds; dialog 0-300
   points: z.number().int().min(1).max(500).optional(),             // dialog 1-500
   segmentTime: z.number().int().min(1).max(15).optional(),         // whole minutes; dialog 1-15
-  questionsPerSegment: z.number().int().min(1).max(10).optional(), // dialog 1-10
+  questionsPerSegment: z.number().int().min(1).max(300).optional(), // up to 100 of each type
   difficulty: z.enum(['easy', 'medium', 'hard']).optional(),
-  questionProvider: z.enum(['minimax', 'openai', 'anthropic', 'google']).optional(),
+  questionProvider: z.enum(['sarvam', 'minimax', 'openai', 'anthropic', 'google']).optional(),
   questionTypeMix: z.object({
     MCQ: z.number().int().min(0).max(100).optional(),
     TF: z.number().int().min(0).max(100).optional(),

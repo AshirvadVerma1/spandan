@@ -16,7 +16,8 @@ export const config = {
   minimaxApiKey: process.env.MINIMAX_API_KEY || '',
   openaiApiKey: process.env.OPENAI_API_KEY || '',
   anthropicApiKey: process.env.ANTHROPIC_API_KEY || '',
-  googleApiKey: process.env.GOOGLE_API_KEY || '',
+  sarvamApiKey: process.env.SARVAM_API_KEY || '',
+  googleApiKey: process.env.GOOGLE_API_KEY || process.env.GEMINI_API_KEY || '',
   nodeEnv: process.env.NODE_ENV || 'development'
 }
 
@@ -35,6 +36,11 @@ export const AI_PROVIDERS = {
     name: 'Claude',
     enabled: !!config.anthropicApiKey,
     icon: '🟠'
+  },
+  sarvam: {
+    name: 'Sarvam',
+    enabled: !!config.sarvamApiKey,
+    icon: '🟣'
   },
   google: {
     name: 'Gemini',

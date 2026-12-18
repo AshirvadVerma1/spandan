@@ -15,7 +15,7 @@ if (!REDIS_URL) {
 }
 
 // Bounded concurrency so N teachers generating at once can't overwhelm the LLM provider / memory.
-const concurrency = Number(process.env.GENERATION_CONCURRENCY) || 2
+const concurrency = Number(process.env.GENERATION_CONCURRENCY) || 8
 
 const worker = new Worker(
   GENERATION_QUEUE,

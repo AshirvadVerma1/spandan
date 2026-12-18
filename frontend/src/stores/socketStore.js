@@ -1,6 +1,6 @@
 import { create } from 'zustand'
 import { io } from 'socket.io-client'
-import { SOCKET_URL } from '../config.js'
+import { SOCKET_URL, BASE_PATH } from '../config.js'
 import useAuthStore from './authStore.js'
 
 export const useSocketStore = create((set, get) => ({
@@ -22,7 +22,9 @@ export const useSocketStore = create((set, get) => ({
 
     const socket = io(SOCKET_URL, {
       auth: { token },
-      path: '/spandan/socket.io',
+      // Same base path as the API (was hardcoded '/spandan'): '/spandan/socket.io' in a proxied
+      // production deployment (unchanged), '/socket.io' in local development (empty base path).
+      path: `${BASE_PATH}/socket.io`,
       transports: ['websocket', 'polling']
     })
 

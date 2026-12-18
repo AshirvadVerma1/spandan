@@ -3,7 +3,6 @@ import Question from '../models/Question.js'
 import RoomMember from '../models/RoomMember.js'
 import Response from '../models/Response.js'
 import Transcript from '../models/Transcript.js'
-import QuestionReview from '../models/QuestionReview.js'
 import { invalidateRoomLive } from './roomLiveCache.js'
 
 export const createRoom = async (name, teacherId, settings = {}) => {
@@ -86,18 +85,16 @@ export const deleteRoom = async (roomId) => {
   // Orphans (e.g. a Response whose room is gone) otherwise break student room-history and
   // skew per-room queries. The room doc is removed first (fail-fast on not-found); if a
   // cascade delete were to partially fail, the null-guards in the read paths still cope.
-  const [responses, members, questions, transcripts, reviews] = await Promise.all([
+  const [responses, members, questions, transcripts] = await Promise.all([
     Response.deleteMany({ roomId }),
     RoomMember.deleteMany({ roomId }),
     Question.deleteMany({ roomId }),
-    Transcript.deleteMany({ roomId }),
-    QuestionReview.deleteMany({ roomId })
+    Transcript.deleteMany({ roomId })
   ])
   console.log(
     `[rooms] deleted room ${roomId} + cascade: ` +
     `${responses.deletedCount} responses, ${members.deletedCount} members, ` +
-    `${questions.deletedCount} questions, ${transcripts.deletedCount} transcripts, ` +
-    `${reviews.deletedCount} question reviews`
+    `${questions.deletedCount} questions, ${transcripts.deletedCount} transcripts`
   )
   return room
 }

@@ -7,8 +7,17 @@ import useThemeStore from '../stores/themeStore'
 import Sidebar from '../components/Sidebar'
 import { PageHeader } from '../components/AppUI'
 import QuestionApprovalPopup from '../components/QuestionApprovalPopup'
+import QuestionSetChooser from '../components/QuestionSetChooser'
+import { countsFromSettings } from '../lib/typeCounts'
+import { releaseOneGo, endOneGo, fetchCurrentSet } from '../lib/oneGoApi'
+import { createLiveTranscriber } from '../lib/liveTranscriber.js'
 import TextQuestionApprovalPopup from '../components/TextQuestionApprovalPopup'
 import CreateQuestionOverlay from '../components/CreateQuestionOverlay'
+import OneGoDialog from '../components/OneGoDialog'
+import SessionOverview from '../components/SessionOverview'
+import OneGoLivePanel from '../components/OneGoLivePanel'
+import useOneGo from '../hooks/useOneGo'
+import useFeatures from '../hooks/useFeatures'
 import TextToQuestionsPopup from '../components/TextToQuestionsPopup'
 import RoomSettingsModal from '../components/RoomSettingsModal'
 import SoundToggle from '../components/SoundToggle'
@@ -20,10 +29,10 @@ import { saveTranscript, getTranscripts } from '../services/transcriptService'
 import { lastSegmentInData, segmentToStart } from '../lib/segments'
 import { installUnlockOnInteraction } from '../lib/sounds'
 import useGeneratedBatchCues from '../hooks/useGeneratedBatchCues'
-import { transcribeAudio, getTranscriptionStatus, convertWebMToWav } from '../services/serverTranscriptionService'
-import { requestQuestionGeneration, fetchAllRoomQuestions, logQuestionReviews } from '../services/questionService'
+import { transcribeAudio, getTranscriptionStatus } from '../services/serverTranscriptionService'
+import { requestQuestionGeneration, fetchAllRoomQuestions } from '../services/questionService'
 import { API_URL } from '../config.js'
-import { ArrowLeft, Check, Clapperboard, Copy, FileText, Hourglass, LoaderCircle, Mic as MicIcon, PenLine, RefreshCw, Settings, Timer, Trophy, Users, X } from 'lucide-react'
+import { ArrowLeft, Check, Clapperboard, Copy, FileText, Hourglass, LoaderCircle, Mic as MicIcon, PenLine, RefreshCw, Settings, Trophy, Users, X } from 'lucide-react'
 import { Ico } from '../components/icons'
 
 function RoomDetailPage() {
@@ -54,10 +63,8 @@ function RoomDetailPage() {
   const [modelStatus, setModelStatus] = useState('Ready')
 
   // MediaRecorder refs for server-side Whisper transcription
-  const mediaRecorderRef = useRef(null)
   const audioChunksRef = useRef([])
   const streamRef = useRef(null)
-  const transcriptionIntervalRef = useRef(null)
   const finalTranscriptRef = useRef('')
   const accumulatedTranscriptRef = useRef('')
   // Aborts any in-flight generation poll (Phase 2D) when the page unmounts.
@@ -65,7 +72,8 @@ function RoomDetailPage() {
   const segmentTranscriptRef = useRef('')
   const recordingActiveRef = useRef(false)
   const selectedMimeTypeRef = useRef('audio/webm')
-  const mediaRecorderStopPromiseRef = useRef(null)
+  const engineRef = useRef(null) // the live transcription engine of the current stream
+  const [interimText, setInterimText] = useState('') // words being spoken right now (not final yet)
 
   // Transcription queue for ordered processing
   const transcriptionQueueRef = useRef([])
@@ -84,17 +92,21 @@ function RoomDetailPage() {
   const segmentTimerRef = useRef(null)
 
   // Question timer for teacher visibility
-  const [activeQuestion, setActiveQuestion] = useState(null)
-  const [questionTimeLeft, setQuestionTimeLeft] = useState(0)
-  const questionTimerRef = useRef(null)
 
 
   // Question generation
   const [isGeneratingQuestions, setIsGeneratingQuestions] = useState(false)
   const [pendingQuestions, setPendingQuestions] = useState([])
   const [showQuestionPopup, setShowQuestionPopup] = useState(false)
-  const [isPopupOpen, setIsPopupOpen] = useState(false)
   const [showCreateQuestion, setShowCreateQuestion] = useState(false)
+  const [showOneGo, setShowOneGo] = useState(false)
+  const [choiceSets, setChoiceSets] = useState(null)       // { A: [...], B: [...] } waiting for the teacher's pick
+  const savedSetsRef = useRef({}) // questions already saved per set, so a retry does not save them twice
+  const [choiceBusy, setChoiceBusy] = useState(false)
+  const [choiceError, setChoiceError] = useState('')
+  const [dismissedSet, setDismissedSet] = useState(null)
+  const oneGoFeatures = useFeatures(room?._id)
+  const teacherOneGo = useOneGo({ roomId: room?._id, socket, enabled: !!oneGoFeatures.oneGo }) // the Send One Go button exists only when the server has ONE_GO on
   const [showTextToQuestions, setShowTextToQuestions] = useState(false)
   const [pastedText, setPastedText] = useState('') // preserved so a failed generation can reopen the popup with the text intact
   const [isGeneratingFromText, setIsGeneratingFromText] = useState(false)
@@ -104,7 +116,6 @@ function RoomDetailPage() {
   const [generatedQuestions, setGeneratedQuestions] = useState([])
   // Segment pause/resume state
   const [isSegmentPaused, setIsSegmentPaused] = useState(false)
-  const [segmentTimerValue, setSegmentTimerValue] = useState(0) // frozen value when paused
   // Pending review state - when timer hits zero and questions auto-generated
   const [isPendingReview, setIsPendingReview] = useState(false)
   const [generateQEnabled, setGenerateQEnabled] = useState(true) // fail-safe button
@@ -117,6 +128,9 @@ function RoomDetailPage() {
     timeToAnswer: 30,
     points: 100
   })
+  // the segment timer calls generation from an older render, so read settings through a ref
+  const roomSettingsRef = useRef(roomSettings)
+  roomSettingsRef.current = roomSettings
   const [totalParticipants, setTotalParticipants] = useState(0)
   const [answerCounts, setAnswerCounts] = useState({}) // questionId -> count
 
@@ -184,31 +198,6 @@ function RoomDetailPage() {
   useEffect(() => {
     if (!socket) return
 
-  const startQuestionTimer = (question) => {
-    const timeToAnswer = question.timeToAnswer || roomSettings.timeToAnswer || 30
-
-    // Clear any existing timer
-    if (questionTimerRef.current) {
-      clearInterval(questionTimerRef.current)
-      questionTimerRef.current = null
-    }
-
-    setActiveQuestion(question)
-    setQuestionTimeLeft(timeToAnswer)
-
-    questionTimerRef.current = setInterval(() => {
-      setQuestionTimeLeft(prev => {
-        if (prev <= 1) {
-          clearInterval(questionTimerRef.current)
-          questionTimerRef.current = null
-          setActiveQuestion(null)
-          return 0
-        }
-        return prev - 1
-      })
-    }, 1000)
-  }
-
   const handleQuestionLaunched = (data) => {
     console.log('[QUESTION LAUNCHED]', data)
   }
@@ -262,6 +251,8 @@ function RoomDetailPage() {
       const status = await getTranscriptionStatus()
       if (status.status === 'ready') {
         setModelStatus('Server Ready')
+      } else if (status.status === 'unavailable') {
+        setModelStatus('Transcription service not running (run npm run dev)')
       } else {
         setModelStatus('Server Loading...')
       }
@@ -338,8 +329,8 @@ function RoomDetailPage() {
     // PAUSE: stop capturing and flush the final complete audio window before using the transcript.
     // In video mode keep the shared tab-audio stream alive for the next segment (only stop the loop).
     if (isVideoMode) {
+      ytPlayerRef.current?.pauseVideo?.() // stop the video at once (not after the flush) while questions generate
       await stopVideoTranscriptionLoop()
-      ytPlayerRef.current?.pauseVideo?.() // stop the video while questions generate and the poll runs
     } else {
       await stopRecording()
     }
@@ -396,9 +387,7 @@ function RoomDetailPage() {
     }
 
     if (generated && generated.length > 0) {
-      setPendingQuestions(generated)
-      setShowQuestionPopup(true)
-      setIsPopupOpen(true)
+      presentGenerated(generated)
       // Questions are in hand and the review popup is up — NOW persist the transcript, fire-and-forget
       // so a slow/failed/hung save can never block the pipeline or lose the generated questions.
       // source defaults to 'audio' (real segment).
@@ -408,28 +397,37 @@ function RoomDetailPage() {
     }
   }
 
+  // Shows what was generated: Type A / Type B chooser when it came as two sets, else the usual review popup.
+  const presentGenerated = (qs) => {
+    const A = qs.filter(q => q.setLabel === 'A'), B = qs.filter(q => q.setLabel === 'B')
+    if (A.length || B.length) { savedSetsRef.current = {}; setChoiceError(''); setChoiceSets({ A, B }) } else { setPendingQuestions(qs); setShowQuestionPopup(true) }
+  }
+
   const generateQuestionsFromText = async (text, segmentIndex) => {
     setIsGeneratingQuestions(true)
     // New controller per generation; aborted on unmount (see the [roomId] effect cleanup).
     genAbortRef.current = new AbortController()
+    const settings = roomSettingsRef.current
     try {
       // Backend may answer synchronously (no Redis) or async with a jobId; the helper polls the
       // job internally and returns the same { success, questions } shape either way.
       const data = await requestQuestionGeneration(text, {
-        numQuestions: roomSettings.questionsPerSegment,
-        difficulty: roomSettings.difficulty,
-        provider: roomSettings.questionProvider || 'minimax',
-        questionTypeMix: roomSettings.questionTypeMix || { MCQ: 0, TF: 100, MSQ: 0 }
+        typeCounts: countsFromSettings(settings), // per set, from Room Settings
+        sets: 2,                           // Type A and Type B, made in ONE call (fewer tokens)
+        difficulty: settings.difficulty,
+        provider: settings.questionProvider || 'minimax',
+        questionTypeMix: settings.questionTypeMix || { MCQ: 0, TF: 100, MSQ: 0 }
       }, { signal: genAbortRef.current.signal })
 
       setIsGeneratingQuestions(false)
       if (data.success && data.questions && data.questions.length > 0) {
-        return data.questions.map(q => ({
+        const all = data.questions.map(q => ({
           ...q,
-          timeToAnswer: roomSettings.timeToAnswer,
-          points: roomSettings.points,
+          timeToAnswer: settings.timeToAnswer,
+          points: settings.points,
           segmentIndex
         }))
+        return all // the server already labelled them Type A / Type B (setLabel)
       }
       throw new Error(data.error || 'No questions generated')
     } catch (error) {
@@ -445,17 +443,16 @@ function RoomDetailPage() {
     setIsGeneratingFromText(true)
 
     try {
-      const typeMix = mode === 'TF'
-        ? { MCQ: 0, TF: 100, MSQ: 0 }
-        : (roomSettings.questionTypeMix || { MCQ: 0, TF: 100, MSQ: 0 })
+      const counts = countsFromSettings(roomSettings)
+      const typeCounts = mode === 'TF' ? { MCQ: 0, TF: counts.MCQ + counts.TF + counts.MSQ, MSQ: 0 } : counts
 
       genAbortRef.current = new AbortController()
       // Helper handles both the sync response and the async (jobId → poll) path.
       const data = await requestQuestionGeneration(text, {
-        numQuestions: roomSettings.questionsPerSegment,
+        typeCounts,
+        sets: 1,
         difficulty: roomSettings.difficulty,
         provider: roomSettings.questionProvider || 'minimax',
-        questionTypeMix: typeMix
       }, { signal: genAbortRef.current.signal })
 
       setIsGeneratingFromText(false)
@@ -601,96 +598,33 @@ function RoomDetailPage() {
 
   // Add transcription result to queue
   const addToTranscriptionQueue = useCallback((sequence, text) => {
+    if (sequence < pendingSequenceRef.current) return // arrived after its segment was flushed: ignore
     transcriptionQueueRef.current.push({ sequence, text })
     // Sort by sequence to maintain order
     transcriptionQueueRef.current.sort((a, b) => a.sequence - b.sequence)
     processTranscriptionQueue()
   }, [processTranscriptionQueue])
 
-  const sendForTranscription = useCallback(async (audioBlob, sequence) => {
-    if (!audioBlob || audioBlob.size < 5000) {
-      console.log(`[TRANSCRIPTION] Skipping small audio: ${audioBlob?.size || 0} bytes`)
-      addToTranscriptionQueue(sequence, '')
-      return
-    }
-
-    try {
-      const headerBytes = new Uint8Array(await audioBlob.slice(0, 4).arrayBuffer())
-      console.log(`[TRANSCRIPTION] Complete blob, sequence ${sequence}, size: ${audioBlob.size}, type: ${audioBlob.type}, header: ${headerBytes[0]},${headerBytes[1]},${headerBytes[2]},${headerBytes[3]}`)
-    } catch (error) {
-      console.warn('[TRANSCRIPTION] Failed to inspect audio header:', error)
-    }
-
-    try {
-      // Convert to WAV for Whisper
-      const wavBlob = await convertWebMToWav(audioBlob)
-
-      if (!wavBlob) {
-        console.log(`[TRANSCRIPTION] Sequence ${sequence} conversion failed, skipping`)
-        addToTranscriptionQueue(sequence, '')
-        return
-      }
-
-      const result = await transcribeAudio(wavBlob)
-      addToTranscriptionQueue(sequence, result.text || '')
-    } catch (error) {
-      console.error(`[TRANSCRIPTION] Error for sequence ${sequence}:`, error.message)
-      addToTranscriptionQueue(sequence, '')
-    }
-  }, [room?._id, addToTranscriptionQueue])
-
+  // LIVE engine (see lib/liveTranscriber.js): reads the audio as PCM, shows the words being spoken right now
+  // (grey interim text) and turns each finished phrase into final text, in order. Runs until the stream ends.
   const startTranscriptionWindow = useCallback(() => {
-    if (!recordingActiveRef.current || !streamRef.current) return
-
-    const sequence = nextSequenceRef.current++
-    const chunks = []
-    const mediaRecorder = new MediaRecorder(streamRef.current, { mimeType: selectedMimeTypeRef.current })
-    mediaRecorderRef.current = mediaRecorder
-
-    mediaRecorderStopPromiseRef.current = new Promise((resolve) => {
-      mediaRecorder.ondataavailable = (event) => {
-        if (event.data.size > 0) {
-          chunks.push(event.data)
-        }
-      }
-
-      mediaRecorder.onerror = (error) => {
-        console.error('MediaRecorder error:', error)
-        setModelStatus('Recording error')
-      }
-
-      mediaRecorder.onstop = async () => {
-        // This recorder may have been SUPERSEDED by a newer window (a fast pause->play, or a
-        // pause->play that lands during the transcription round-trip below, starts a fresh
-        // recorder and repoints mediaRecorderRef). A superseded recorder must not touch the shared
-        // stop-timer or re-arm the loop, or it would clear the new window's timer and spawn a
-        // duplicate recorder — which is what silently stalls transcription on production. It still
-        // ships its own captured audio.
-        if (mediaRecorderRef.current === mediaRecorder && transcriptionIntervalRef.current) {
-          clearTimeout(transcriptionIntervalRef.current)
-          transcriptionIntervalRef.current = null
-        }
-
-        const audioBlob = new Blob(chunks, { type: mediaRecorder.mimeType || selectedMimeTypeRef.current })
-        console.log(`[TRANSCRIPTION] Sending sequence ${sequence}, size: ${audioBlob.size} bytes`)
-        await sendForTranscription(audioBlob, sequence)
-        resolve()
-
-        // Re-check identity AFTER the async send: only the current window may re-arm the loop.
-        if (mediaRecorderRef.current === mediaRecorder && recordingActiveRef.current) {
-          startTranscriptionWindow()
-        }
-      }
+    if (!recordingActiveRef.current || !streamRef.current || !streamRef.current.active) return // stream ended (Stop sharing)
+    const old = engineRef.current
+    if (old && old.stream === streamRef.current) return // already running on this stream
+    if (old) { old.stop(1000).catch(() => {}); engineRef.current = null }
+    const engine = createLiveTranscriber({
+      stream: streamRef.current,
+      allocSequence: () => nextSequenceRef.current++,
+      getContext: () => segmentTranscriptRef.current.slice(-200), // last words = context for accuracy
+      transcribe: async (wav, opts) => { const r = await transcribeAudio(wav, opts.context, { fast: opts.fast }); setModelStatus('Server Ready'); return r },
+      onFinal: (seq, text) => addToTranscriptionQueue(seq, text),
+      onInterim: (text) => setInterimText(text),
+      onError: (e) => { console.error('[TRANSCRIPTION]', e.message); setModelStatus(`Transcription error: ${e.message}`.slice(0, 110)) }
     })
+    engineRef.current = engine
+    engine.start().catch((e) => { console.error('[TRANSCRIPTION] could not start', e); setModelStatus(`Could not start live transcription: ${e.message}`.slice(0, 110)) })
+  }, [addToTranscriptionQueue])
 
-    mediaRecorder.start()
-    transcriptionIntervalRef.current = setTimeout(() => {
-      if (mediaRecorder.state !== 'inactive') {
-        mediaRecorder.stop()
-      }
-    }, 10000)
-  }, [sendForTranscription])
-  
   const startRecording = async ({ resetSegment = true } = {}) => {
     if (recordingActiveRef.current) return
 
@@ -716,7 +650,7 @@ function RoomDetailPage() {
 
     try {
       // Request microphone access
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } })
       streamRef.current = stream
 
       // Initialize MediaRecorder - try OGG first as it handles chunking better than WebM
@@ -764,28 +698,27 @@ function RoomDetailPage() {
     }
   }
 
-  const stopRecording = async () => {
+  // Stop listening and collect the text of what was already said: the phrase being spoken is finished and
+  // converted too. Waits at most capMs for text still being converted (25 s); only a service that is truly
+  // stuck is given up on, so the questions can still start.
+  const flushTranscription = async (capMs = 25000) => {
     recordingActiveRef.current = false
-
-    // Stop the current 10-second recorder window.
-    if (transcriptionIntervalRef.current) {
-      clearTimeout(transcriptionIntervalRef.current)
-      transcriptionIntervalRef.current = null
+    const engine = engineRef.current
+    engineRef.current = null
+    if (engine) {
+      setModelStatus('Finishing transcription...')
+      const { done } = await engine.stop(capMs)
+      if (!done) { // give up on stragglers and everything queued behind them
+        pendingSequenceRef.current = nextSequenceRef.current
+        transcriptionQueueRef.current = []
+      }
     }
-
-    // Stop MediaRecorder
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-      mediaRecorderRef.current.stop()
-    }
-
-    if (mediaRecorderStopPromiseRef.current) {
-      await mediaRecorderStopPromiseRef.current
-      mediaRecorderStopPromiseRef.current = null
-    }
-
-    // Wait briefly for transcription queue updates from the final chunk.
-    await new Promise(resolve => setTimeout(resolve, 500))
+    setInterimText('')
     await processTranscriptionQueue()
+  }
+
+  const stopRecording = async () => {
+    await flushTranscription()
 
     // Stop all tracks
       if (streamRef.current) {
@@ -932,7 +865,7 @@ function RoomDetailPage() {
       // window/screen chooser), so the teacher just clicks "Share" once instead of hunting for the
       // right tab. Chromium-only hint; ignored elsewhere. The prompt itself can't be removed — the
       // browser always requires an explicit user confirm for screen/tab capture.
-      const display = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true, preferCurrentTab: true })
+      const display = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }, preferCurrentTab: true })
       const audioTracks = display.getAudioTracks()
       if (!audioTracks.length) {
         display.getTracks().forEach(t => t.stop())
@@ -943,6 +876,9 @@ function RoomDetailPage() {
       const stream = new MediaStream(audioTracks)
       // If the teacher stops sharing via the browser UI, end the capture session.
       audioTracks[0].addEventListener('ended', () => {
+        // Stop sharing: the recorder has already captured everything up to this moment. Do NOT start a new
+        // window, flush: the partial window (e.g. 10 s of speech) is transcribed and added to the transcript.
+        recordingActiveRef.current = false
         setVideoSessionActive(false)
         stopRecording()
       })
@@ -961,15 +897,12 @@ function RoomDetailPage() {
       pendingSequenceRef.current = 0; isProcessingQueueRef.current = false
       setCurrentSegment(segmentToStart({ lastUsed: lastSegmentRef.current, fresh: true }))
       setVideoSessionActive(true)
-      setModelStatus('Ready - press play to begin')
-
-      // If the video is already playing, begin capturing immediately.
-      if (ytPlayerRef.current?.getPlayerState?.() === 1) {
-        recordingActiveRef.current = true
-        setIsTranscribing(true); setModelStatus('Listening...')
-        startTranscriptionWindow()
-        setIsRecording(true)
-      }
+      // Start listening RIGHT AWAY, as soon as sharing begins: whatever is said (video playing, paused or a
+      // teacher talking) is transcribed live. Silence is ignored by the engine, so nothing is wasted.
+      recordingActiveRef.current = true
+      setIsTranscribing(true); setModelStatus('Listening...')
+      startTranscriptionWindow()
+      setIsRecording(true)
     } catch (e) {
       console.error('beginVideoSession failed:', e)
       setModelStatus('Tab share cancelled')
@@ -978,35 +911,27 @@ function RoomDetailPage() {
 
   // Stop the transcription windows but KEEP the shared tab-audio stream (used at segment completion).
   const stopVideoTranscriptionLoop = async () => {
-    recordingActiveRef.current = false
-    if (transcriptionIntervalRef.current) { clearTimeout(transcriptionIntervalRef.current); transcriptionIntervalRef.current = null }
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') mediaRecorderRef.current.stop()
-    if (mediaRecorderStopPromiseRef.current) { await mediaRecorderStopPromiseRef.current; mediaRecorderStopPromiseRef.current = null }
-    await new Promise(resolve => setTimeout(resolve, 500))
-    await processTranscriptionQueue()
+    await flushTranscription()
     if (segmentTimerRef.current) { clearInterval(segmentTimerRef.current); segmentTimerRef.current = null }
     setIsRecording(false); setIsTranscribing(false); setModelStatus('Ready')
     // streamRef intentionally kept alive for the next segment.
   }
 
-  // Play -> (re)start the 10s transcription windows + arm/resume the segment timer. Stream stays alive.
+  // Play: make sure we are listening (normally already true since sharing began) + resume the segment clock.
   const handleVideoPlay = () => {
     if (isEnded || !videoSessionActive) return
-    if (recordingActiveRef.current) return
-    recordingActiveRef.current = true
-    setIsTranscribing(true); setModelStatus('Listening...')
-    startTranscriptionWindow()
+    if (!recordingActiveRef.current) {
+      recordingActiveRef.current = true
+      setIsTranscribing(true); setModelStatus('Listening...')
+      startTranscriptionWindow()
+    }
     if (isSegmentPaused) resumeSegmentTimer()
-    else if (!isRecording) setIsRecording(true) // first play arms a fresh segment timer
+    else if (!isRecording) setIsRecording(true)
   }
 
-  // Pause -> stop the transcription windows (flush current) + freeze the timer. Keep the stream.
+  // Pause: only the segment clock is frozen. Listening continues, so words spoken while paused are still live.
   const handleVideoPause = () => {
-    if (!videoSessionActive || !recordingActiveRef.current) return
-    recordingActiveRef.current = false
-    if (transcriptionIntervalRef.current) { clearTimeout(transcriptionIntervalRef.current); transcriptionIntervalRef.current = null }
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') mediaRecorderRef.current.stop()
-    setIsTranscribing(false)
+    if (!videoSessionActive) return
     if (segmentTimerRef.current) pauseSegmentTimer()
   }
 
@@ -1056,9 +981,7 @@ function RoomDetailPage() {
       // startRecording when the teacher resumes).
       const questions = await generateQuestionsFromText(textToUse, currentSegment)
       if (questions && questions.length > 0) {
-        setPendingQuestions(questions)
-        setShowQuestionPopup(true)
-        setIsPopupOpen(true)
+        presentGenerated(questions)
         // Persist the transcript only once questions exist — fire-and-forget so it never blocks.
         // Live transcript → source 'audio'; segmentIndex matches the questions (currentSegment).
         markSegmentUsed(currentSegment)
@@ -1073,17 +996,7 @@ function RoomDetailPage() {
     setIsGeneratingQuestions(false)
   }
 
-  // Review log for generated questions. `meta` comes from the approval pop-up: { generated, batchId,
-  // position }; `source` is which pop-up it came from. Approvals ride on POST /questions (the server
-  // logs them with the stored question); rejections and skips are sent here, fire-and-forget.
-  const reviewEntry = (question, meta, source) =>
-    meta ? { ...meta, source, segmentIndex: question?.segmentIndex ?? null } : undefined
-  const logReviews = (decision, items, source) => {
-    const entries = items.filter((m) => m?.generated).map((m) => ({ ...reviewEntry(m.generated, m, source), decision }))
-    logQuestionReviews(room?._id, entries)
-  }
-
-  const handleApproveQuestion = async (question, meta) => {
+  const handleApproveQuestion = async (question) => {
     try {
       const response = await fetch(`${API_URL}/questions`, {
         method: 'POST',
@@ -1101,7 +1014,7 @@ function RoomDetailPage() {
           timeToAnswer: question.timeToAnswer || roomSettings.timeToAnswer || 30,
           points: question.points || roomSettings.points || 100,
           status: 'approved',
-          review: reviewEntry(question, meta, 'segment')
+          launch: true // server saves AND sends it to students in one step (faster than saving, then emitting from here)
         })
       })
 
@@ -1109,8 +1022,8 @@ function RoomDetailPage() {
         const data = await response.json()
         setGeneratedQuestions(prev => [data.question, ...prev])
 
-        // Emit to students via socket
-        if (socket && isConnected) {
+        // Emit to students via socket (only if the server did not already launch it)
+        if (!data.launched && socket && isConnected) {
           socket.emit('new_question', {
             roomCode: room.code,
             question: data.question
@@ -1122,12 +1035,102 @@ function RoomDetailPage() {
     }
   }
 
-  const handleRejectQuestion = (question, meta) => {
-    if (meta) logReviews('rejected', [meta], 'segment')
+  // Review finished (or closed): clear the segment's text and start the next segment.
+  const endReviewAndResume = () => {
+    setShowQuestionPopup(false)
+    setChoiceSets(null)
+    setPendingQuestions([])
+    setSegmentTranscript('')
+    segmentTranscriptRef.current = ''
+    finalTranscriptRef.current = ''
+    setIsPendingReview(false)
+    setGenerateQEnabled(true)
+    setSegmentTimeLeft(roomSettings.segmentTime * 60)
+    startRecording({ resetSegment: false })
+    if (isVideoMode) resumeTeacherVideo() // resume the video (live: jump to live edge) after review
+    if (isVideoMode && streamRef.current?.active && !recordingActiveRef.current) { // keep listening after review even if the video stays paused
+      recordingActiveRef.current = true; setIsTranscribing(true); setModelStatus('Listening...'); startTranscriptionWindow()
+    }
+    // leaderboard fold fires via the pop-up-close watcher (approvalPopupWasOpenRef) on close
+  }
+
+  const saveQuestion = async (q, launch) => {
+    const r = await fetch(`${API_URL}/questions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
+      body: JSON.stringify({
+        roomId: room._id, type: q.type, question: q.question, options: q.options, explanation: q.explanation,
+        segmentIndex: q.segmentIndex, timeToAnswer: q.timeToAnswer || roomSettings.timeToAnswer || 30,
+        points: q.points || roomSettings.points || 100, status: 'approved', launch
+      })
+    })
+    if (!r.ok) throw new Error('Could not save the question. Try again.')
+    return r.json()
+  }
+
+  // Send a whole set at once (One Go). Timer per question = Time to Answer from Room Settings.
+  const releaseSet = async (questions) => {
+    const per = Math.min(300, Math.max(5, Number(roomSettings.timeToAnswer) || 30))
+    const payload = { roomId: room._id, questionIds: questions.map(q => q._id), perQuestionSec: per, windowSec: per * questions.length + 10, /* no retry round: 10s slack only */ leadSec: 0 }
+    try {
+      await releaseOneGo(payload)
+    } catch (e) {
+      if (e.message !== 'one_go_active') throw e
+      // The earlier set stays "open" after its timers have run out: close it, but never while students are still answering.
+      const { set: open } = await fetchCurrentSet(room._id)
+      const answering = open && (!open.strict || teacherOneGo.serverNow() < open.startAt + open.questionIds.length * open.perQuestionSec * 1000)
+      if (answering) throw new Error('Students are still answering the last set. Try again when its timer ends.')
+      if (open) await endOneGo(open.setId)
+      await releaseOneGo(payload)
+    }
+    return per * questions.length
+  }
+
+  // One tap on Type A / Type B: launch it to students, then start the next segment.
+  const launchSet = async (label) => {
+    const qs = choiceSets[label]
+    // a single question, or One Go switched off on the server
+    if (qs.length > 1 && !oneGoFeatures.oneGo) { setChoiceSets(null); setPendingQuestions(qs); setShowQuestionPopup(true); return }
+    setChoiceBusy(true); setChoiceError('')
+    try {
+      let seconds
+      if (qs.length === 1) {
+        const data = await saveQuestion(qs[0], true)
+        if (data.blocked) throw new Error('A set is still open for students. Try again when it ends.')
+        if (!data.launched && socket && isConnected) socket.emit('new_question', { roomCode: room.code, question: data.question })
+        setGeneratedQuestions(prev => [data.question, ...prev])
+        seconds = data.question.timeToAnswer || roomSettings.timeToAnswer || 30
+      } else {
+        let saved = savedSetsRef.current[label]
+        if (!saved) {
+          const r = await fetch(`${API_URL}/questions/bulk`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
+            body: JSON.stringify({ roomId: room._id, questions: qs.map(q => ({ ...q, timeToAnswer: q.timeToAnswer || roomSettings.timeToAnswer || 30, points: q.points || roomSettings.points || 100 })) })
+          })
+          if (!r.ok) throw new Error('Could not save the questions. Try again.')
+          saved = (await r.json()).questions
+          savedSetsRef.current[label] = saved
+          setGeneratedQuestions(prev => [...[...saved].reverse(), ...prev])
+        }
+        seconds = await releaseSet(saved)
+        teacherOneGo.refresh()
+      }
+      setTimeout(emitSegmentDone, (seconds + 2) * 1000) // add this segment to the leaderboard once answering is over
+      endReviewAndResume()
+    } catch (e) {
+      setChoiceError(e.message || 'Could not launch. Try again.')
+    } finally {
+      setChoiceBusy(false)
+    }
+  }
+
+  const handleRejectQuestion = (question) => {
+    console.log('Question rejected:', question.question)
   }
 
   // Handle approve from TextQuestionApprovalPopup (text-based questions)
-  const handleTextQuestionApprove = async (question, meta) => {
+  const handleTextQuestionApprove = async (question) => {
     try {
       const response = await fetch(`${API_URL}/questions`, {
         method: 'POST',
@@ -1145,7 +1148,7 @@ function RoomDetailPage() {
           timeToAnswer: question.timeToAnswer || roomSettings.timeToAnswer || 30,
           points: question.points || roomSettings.points || 100,
           status: 'approved',
-          review: reviewEntry(question, meta, 'paste')
+          launch: true // server saves AND sends it to students in one step (faster than saving, then emitting from here)
         })
       })
 
@@ -1153,7 +1156,7 @@ function RoomDetailPage() {
         const data = await response.json()
         setGeneratedQuestions(prev => [data.question, ...prev])
 
-        if (socket && isConnected) {
+        if (!data.launched && socket && isConnected) {
           socket.emit('new_question', {
             roomCode: room.code,
             question: data.question
@@ -1165,8 +1168,8 @@ function RoomDetailPage() {
     }
   }
 
-  const handleTextQuestionReject = (question, meta) => {
-    if (meta) logReviews('rejected', [meta], 'paste')
+  const handleTextQuestionReject = (question) => {
+    console.log('Text question rejected:', question.question)
   }
 
   const handleTextQuestionClose = () => {
@@ -1190,7 +1193,8 @@ function RoomDetailPage() {
           options: questionData.options,
           timeToAnswer: questionData.timeToAnswer || roomSettings.timeToAnswer || 30,
           points: questionData.points || roomSettings.points || 100,
-          status: 'approved'
+          status: 'approved',
+          launch: true // server saves AND sends it to students in one step (faster than saving, then emitting from here)
         })
       })
 
@@ -1201,7 +1205,9 @@ function RoomDetailPage() {
         // Emit to socket for students to receive (include roomCode)
         console.log('Emitting new_question event:', { roomCode: room.code, question: data.question })
         console.log('Socket connected:', !!socket, 'isConnected:', isConnected, 'isRoomJoined:', isRoomJoined)
-        if (socket && isConnected) {
+        if (data.launched) {
+          // already sent to students by the server
+        } else if (socket && isConnected) {
           socket.emit('new_question', {
             roomCode: room.code,
             question: data.question
@@ -1383,51 +1389,6 @@ function RoomDetailPage() {
               </div>
             )}
 
-            {/* Question Timer Display - Shows when a question is active */}
-            {activeQuestion && questionTimeLeft > 0 && (
-              <div style={{
-                padding: '8px 16px',
-                background: questionTimeLeft <= 5 ? 'rgba(239, 68, 68, 0.15)' : 'rgba(16, 185, 129, 0.1)',
-                borderRadius: '8px',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '8px',
-                border: `2px solid ${questionTimeLeft <= 5 ? '#ef4444' : '#10b981'}`
-              }}>
-                <span style={{ fontSize: '14px', color: questionTimeLeft <= 5 ? '#ef4444' : '#10b981', fontWeight: '600' }}>
-                  <Ico as={Timer} /> Answer
-                </span>
-                <span style={{
-                  fontSize: '20px',
-                  color: questionTimeLeft <= 5 ? '#ef4444' : '#10b981',
-                  fontWeight: '700',
-                  animation: questionTimeLeft <= 5 ? 'pulse 0.5s infinite' : 'none'
-                }}>
-                  {questionTimeLeft}s
-                </span>
-                {questionTimeLeft <= 5 && (
-                  <span style={{ fontSize: '12px', color: '#ef4444', fontWeight: '600' }}>
-                    TIME!
-                  </span>
-                )}
-              </div>
-            )}
-            {activeQuestion && questionTimeLeft === 0 && (
-              <div style={{
-                padding: '8px 16px',
-                background: 'rgba(239, 68, 68, 0.1)',
-                borderRadius: '8px',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '8px',
-                border: '2px solid #ef4444'
-              }}>
-                <span style={{ fontSize: '14px', color: '#ef4444', fontWeight: '600' }}>
-                  <Ico as={Timer} /> Time's Up!
-                </span>
-              </div>
-            )}
-
             {/* Paste & Generate Button */}
             {!isEnded && (
               <button
@@ -1470,6 +1431,16 @@ function RoomDetailPage() {
                 }}
               >
                 <Ico as={PenLine} /> Create Q
+              </button>
+            )}
+
+            {/* Send One Go (flagged) */}
+            {!isEnded && oneGoFeatures.oneGo && (
+              <button
+                onClick={() => setShowOneGo(true)}
+                style={{ padding: '8px 16px', background: 'transparent', color: 'var(--accent-solid)', border: '1px solid var(--accent-solid)', borderRadius: '8px', fontSize: '14px', fontWeight: '500', cursor: 'pointer' }}
+              >
+                Send One Go
               </button>
             )}
 
@@ -1538,6 +1509,18 @@ function RoomDetailPage() {
               </button>
             )}
           </div>
+
+          {/* Session overview (live numbers the page already has) */}
+          <SessionOverview
+            students={totalParticipants}
+            activePolls={teacherOneGo.set && teacherOneGo.set.phase === 'open' ? 1 : 0}
+            responses={Object.values(answerCounts || {}).reduce((a, b) => a + (Number(b) || 0), 0)}
+          />
+
+          {/* One Go live panel: exactly what is happening in the set */}
+          {oneGoFeatures.oneGo && teacherOneGo.set && teacherOneGo.set.setId !== dismissedSet && (
+            <OneGoLivePanel key={teacherOneGo.set.setId} setId={teacherOneGo.set.setId} onDismiss={() => setDismissedSet(teacherOneGo.set.setId)} onEnded={() => teacherOneGo.refresh()} />
+          )}
 
           {/* Microphone and Transcription Row - 30/70 Split */}
           <div style={{ display: 'flex', gap: '20px', height: isMobile ? 'auto' : '470px', marginBottom: '20px', flexWrap: 'wrap', overflowX: 'hidden' }}>
@@ -1674,8 +1657,8 @@ function RoomDetailPage() {
                   )}
                   <p style={{ margin: '10px 0 0', fontSize: '12px', color: 'var(--text-secondary)', textAlign: 'center' }}>
                     {videoSessionActive
-                      ? (isTranscribing ? 'Listening to tab audio...' : 'Session ready - press play to capture.')
-                      : 'Share this tab’s audio, then play the video to capture the lecture.'}
+                      ? (isTranscribing ? 'Listening live: whatever is said appears as it is spoken.' : 'Session ready.')
+                      : 'Share this tab’s audio: transcription starts live the moment you share.'}
                     {'  '}{modelStatus}
                   </p>
                 </div>
@@ -1777,8 +1760,8 @@ function RoomDetailPage() {
                     <span style={{ color: 'var(--text-primary)', fontWeight: '600' }}>{roomSettings.segmentTime} min</span>
                   </div>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <span style={{ color: 'var(--text-secondary)' }}>Questions/Segment:</span>
-                    <span style={{ color: 'var(--text-primary)', fontWeight: '600' }}>{roomSettings.questionsPerSegment}</span>
+                    <span style={{ color: 'var(--text-secondary)' }}>Questions per option:</span>
+                    <span style={{ color: 'var(--text-primary)', fontWeight: '600' }}>{Object.values(countsFromSettings(roomSettings)).reduce((a, b) => a + b, 0)}</span>
                   </div>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                     <span style={{ color: 'var(--text-secondary)' }}>Difficulty:</span>
@@ -1873,9 +1856,9 @@ function RoomDetailPage() {
                 maxHeight: isMobile ? '220px' : '470px',
                 overflowY: 'auto'
               }}>
-                {transcript ? transcript : (
+                {transcript || interimText ? (<>{transcript}{interimText && <span style={{ opacity: 0.55 }}>{interimText}</span>}</>) : (
                   <span style={{ fontStyle: 'italic' }}>
-                    Click the microphone to start real-time transcription.
+                    {isVideoMode ? 'Start the session (share tab audio): the words appear here live as they are spoken.' : 'Click the microphone to start real-time transcription.'}
                   </span>
                 )}
               </div>
@@ -2053,48 +2036,20 @@ function RoomDetailPage() {
           questions={pendingQuestions}
           onApprove={handleApproveQuestion}
           onReject={handleRejectQuestion}
-          onSkip={(items) => logReviews('skipped', items, 'segment')}
-          onComplete={() => {
-            // All questions reviewed - close popup and resume for next segment
-            setShowQuestionPopup(false)
-            setIsPopupOpen(false)
-            setPendingQuestions([])
-
-            // Clear segment transcript for fresh start
-            setSegmentTranscript('')
-            segmentTranscriptRef.current = ''
-            finalTranscriptRef.current = ''
-
-            // Reset pending review flag
-            setIsPendingReview(false)
-            setGenerateQEnabled(true)
-
-            // Reset segment timer
-            setSegmentTimeLeft(roomSettings.segmentTime * 60)
-
-            // Resume recording for next segment
-            startRecording({ resetSegment: false })
-            if (isVideoMode) resumeTeacherVideo() // resume the video (live: jump to live edge) after review
-            // leaderboard fold fires via the pop-up-close watcher (approvalPopupWasOpenRef) on close
-
-            // Timer will auto-start via the useEffect since isPendingReview is now false
-          }}
-          onClose={() => {
-            // Teacher manually closed popup - same as complete for next segment
-            setShowQuestionPopup(false)
-            setIsPopupOpen(false)
-            setPendingQuestions([])
-            setSegmentTranscript('')
-            segmentTranscriptRef.current = ''
-            finalTranscriptRef.current = ''
-            setIsPendingReview(false)
-            setGenerateQEnabled(true)
-            setSegmentTimeLeft(roomSettings.segmentTime * 60)
-            startRecording({ resetSegment: false })
-            if (isVideoMode) resumeTeacherVideo() // resume the video (live: jump to live edge) after review
-            // leaderboard fold fires via the pop-up-close watcher (approvalPopupWasOpenRef) on close
-          }}
+          onComplete={endReviewAndResume}
+          onClose={endReviewAndResume}
         />
+      )}
+
+      {choiceSets && (
+        <QuestionSetChooser sets={choiceSets} busy={choiceBusy} error={choiceError}
+          onLaunch={launchSet} seconds={Number(roomSettings.timeToAnswer) || 30} onClose={endReviewAndResume} />
+      )}
+
+      {showOneGo && (
+        <OneGoDialog roomId={room._id}
+          onClose={() => setShowOneGo(false)}
+          onSent={() => teacherOneGo.refresh()} />
       )}
 
       {/* Create Question Overlay */}
@@ -2168,7 +2123,6 @@ function RoomDetailPage() {
           questions={pendingTextQuestions}
           onApprove={handleTextQuestionApprove}
           onReject={handleTextQuestionReject}
-          onSkip={(items) => logReviews('skipped', items, 'paste')}
           onClose={handleTextQuestionClose}
           onNext={handleTextQuestionClose}
           isLast={true}

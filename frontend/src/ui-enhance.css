@@ -1,0 +1,130 @@
+/* UI enhancement layer. Imported LAST (main.jsx), so it only overrides design tokens and adds a few
+   utility classes. Delete the import to go back to the previous look. */
+
+/* ---- Light: clean academic look ---- */
+:root {
+  --bg-primary: #F8FAFC;
+  --bg-secondary: #FFFFFF;
+  --bg-card: #FFFFFF;
+  --bg-card-rgb: 255, 255, 255;
+  --border-color: #E2E8F0;
+  --nav-hover: #F1F5F9;
+  --text-primary: #0F172A;
+  --text-secondary: #64748B;
+  --accent-2: #8B5CF6;
+  --accent-vivid: linear-gradient(135deg, #3B82F6, #8B5CF6);
+  --radius-lg: 18px;
+  --shadow-md: 0 6px 18px rgba(15, 23, 42, 0.07), 0 2px 6px rgba(15, 23, 42, 0.04);
+  --shadow-lg: 0 16px 40px rgba(15, 23, 42, 0.12);
+  --sp-danger: #DC2626;
+  --sp-success: #059669;
+}
+
+/* ---- Dark: black background, white text, blue/purple highlights ---- */
+[data-theme="dark"] {
+  --bg-primary: #0B0F19;
+  --bg-secondary: #111827;
+  --bg-card: #111827;
+  --bg-card-rgb: 17, 24, 39;
+  --border-color: #1E293B;
+  --nav-hover: #1E293B;
+  --input-bg: #111827;
+  --sidebar-bg: #0B0F19;
+  --text-primary: #F8FAFC;
+  --text-secondary: #94A3B8;
+  --accent: #60A5FA;            /* text-safe blue on the dark cards */
+  --accent-solid: #2563EB;      /* filled buttons that carry white text (5.2:1) */
+  --accent-2: #A78BFA;
+  --accent-gradient: linear-gradient(135deg, #3B82F6, #8B5CF6);
+  --accent-vivid: linear-gradient(135deg, #3B82F6, #8B5CF6);
+  --header-bg: linear-gradient(120deg, #0B0F19 0%, #1E293B 60%, #2E2A6B 100%);
+  --bg-gradient: linear-gradient(135deg, #0B0F19 85%, #111827 100%);
+  --shadow-md: 0 8px 22px rgba(0, 0, 0, 0.45), 0 2px 6px rgba(0, 0, 0, 0.35);
+  --shadow-lg: 0 18px 44px rgba(0, 0, 0, 0.55);
+  --sp-danger: #F87171;
+  --sp-success: #34D399;
+}
+
+body { transition: background-color .25s ease, color .25s ease; }
+button { transition: transform .12s ease, box-shadow .15s ease, background-color .15s ease, border-color .15s ease; }
+button:not(:disabled):active { transform: scale(.98); }
+
+/* ---- reusable pieces ---- */
+.sp-glass {
+  background: color-mix(in srgb, var(--bg-card) 78%, transparent);
+  -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px);
+  border: 1px solid color-mix(in srgb, var(--border-color) 85%, transparent);
+  border-radius: 20px; box-shadow: var(--shadow-lg); color: var(--text-primary);
+}
+.sp-gradient-text { background: var(--accent-vivid); -webkit-background-clip: text; background-clip: text; color: transparent; }
+.sp-btn { padding: 11px 20px; border-radius: 12px; border: 1px solid var(--border-color); background: transparent; color: var(--text-primary); font-size: 14px; font-weight: 600; cursor: pointer; }
+.sp-btn:disabled { opacity: .5; cursor: not-allowed; }
+.sp-btn-primary { border: none; color: #fff; background: var(--accent-vivid); box-shadow: 0 6px 16px rgba(59, 130, 246, .35); }
+.sp-chip { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); }
+
+/* ---- question screen ---- */
+.sp-progress { height: 10px; border-radius: 999px; background: color-mix(in srgb, var(--text-secondary) 20%, transparent); overflow: hidden; }
+.sp-progress > span { display: block; height: 100%; border-radius: 999px; background: var(--accent-vivid); transition: width .45s cubic-bezier(.4, 0, .2, 1); }
+.sp-timer { font-variant-numeric: tabular-nums; font-weight: 700; font-size: 15px; padding: 4px 12px; border-radius: 999px; background: color-mix(in srgb, var(--text-secondary) 14%, transparent); transition: background-color .3s, color .3s; }
+.sp-timer.is-danger { color: var(--sp-danger); background: color-mix(in srgb, var(--sp-danger) 16%, transparent); animation: sp-soft-red 1s ease-in-out infinite; }
+.sp-q-wrap.is-danger .sp-q-card { box-shadow: 0 0 0 2px color-mix(in srgb, var(--sp-danger) 45%, transparent), var(--shadow-lg); }
+.sp-option { display: flex; align-items: center; gap: 14px; width: 100%; text-align: left; padding: 14px 16px; border-radius: 14px; cursor: pointer;
+  background: color-mix(in srgb, var(--bg-card) 70%, transparent); color: var(--text-primary); border: 2px solid var(--border-color); font-size: 15px; }
+.sp-option:hover { border-color: color-mix(in srgb, var(--accent) 60%, var(--border-color)); transform: translateY(-1px); }
+.sp-option .sp-letter { flex: none; width: 32px; height: 32px; border-radius: 10px; display: grid; place-items: center; font-weight: 800; font-size: 14px;
+  background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); transition: background .2s, color .2s; }
+.sp-option.is-selected { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, var(--bg-card)); animation: sp-pulse .35s ease-out; }
+.sp-option.is-selected .sp-letter { background: var(--accent-vivid); color: #fff; }
+.sp-slide-in { animation: sp-slide-in .35s cubic-bezier(.2, .8, .2, 1); }
+
+/* ---- summary rows / activities ---- */
+.sp-row { display: flex; justify-content: space-between; align-items: center; padding: 8px 12px; border-radius: 10px; font-weight: 600; }
+.sp-row.ok { background: color-mix(in srgb, var(--sp-success) 14%, transparent); }
+.sp-row.ok b { color: var(--sp-success); }
+.sp-row.miss { background: color-mix(in srgb, var(--sp-danger) 12%, transparent); }
+.sp-row.miss b { color: var(--sp-danger); }
+.sp-row.pending { background: color-mix(in srgb, var(--text-secondary) 12%, transparent); }
+.sp-activity { display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; padding: 14px 16px; border-radius: 14px; cursor: pointer; text-align: left;
+  background: color-mix(in srgb, var(--bg-card) 70%, transparent); border: 1px solid var(--border-color); color: var(--text-primary); font-size: 15px; font-weight: 600; }
+.sp-activity:hover { border-color: var(--accent); transform: translateY(-1px); box-shadow: var(--shadow-md); }
+.sp-stat { flex: 1 1 140px; padding: 14px 16px; border-radius: 16px; background: var(--bg-card); border: 1px solid var(--border-color); box-shadow: var(--shadow-sm); }
+.sp-stat .v { font-size: 26px; font-weight: 800; line-height: 1.1; }
+.sp-stat .l { font-size: 12px; color: var(--text-secondary); margin-top: 4px; }
+.sp-live-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--sp-success); margin-right: 6px; animation: sp-soft-red 1.6s ease-in-out infinite; }
+.sp-check { width: 64px; height: 64px; border-radius: 50%; display: grid; place-items: center; margin: 0 auto 12px; font-size: 34px; color: #fff; background: linear-gradient(135deg, #10B981, #3B82F6); animation: sp-pulse .6s ease-out; }
+
+@keyframes sp-slide-in { from { opacity: 0; transform: translateX(28px); } to { opacity: 1; transform: none; } }
+@keyframes sp-pulse { 0% { transform: scale(1); } 45% { transform: scale(1.025); } 100% { transform: scale(1); } }
+@keyframes sp-soft-red { 0%, 100% { opacity: 1; } 50% { opacity: .65; } }
+
+@media (prefers-reduced-motion: reduce) {
+  .sp-slide-in, .sp-option.is-selected, .sp-timer.is-danger, .sp-check, .sp-live-dot { animation: none; }
+  .sp-progress > span, .sp-option, button { transition: none; }
+}
+
+/* ---- question generation (teacher wizard) ---- */
+.sp-seg { display: inline-flex; padding: 4px; gap: 4px; border-radius: 12px; background: color-mix(in srgb, var(--text-secondary) 14%, transparent); }
+.sp-seg button { border: none; background: transparent; color: var(--text-primary); padding: 8px 14px; border-radius: 9px; font-size: 13px; font-weight: 600; cursor: pointer; }
+.sp-seg button.on { background: var(--accent-vivid); color: #fff; box-shadow: 0 4px 12px rgba(59, 130, 246, .35); }
+.sp-stepper { display: inline-flex; align-items: center; gap: 4px; padding: 4px; border-radius: 12px; background: color-mix(in srgb, var(--text-secondary) 14%, transparent); }
+.sp-stepper button { width: 34px; height: 34px; border-radius: 9px; border: none; font-size: 18px; cursor: pointer; background: var(--bg-card); color: var(--text-primary); }
+.sp-stepper button:disabled { opacity: .4; cursor: not-allowed; }
+.sp-stepper b { min-width: 34px; text-align: center; font-size: 16px; }
+.sp-chip-btn { border: 1px solid var(--border-color); background: transparent; color: var(--text-primary); padding: 4px 10px; border-radius: 999px; font-size: 12px; cursor: pointer; }
+.sp-chip-btn:hover { border-color: var(--accent); color: var(--accent); }
+.sp-note { padding: 12px 14px; border-radius: 12px; font-size: 13.5px; line-height: 1.45; border: 1px solid var(--border-color); }
+.sp-note.ok { background: color-mix(in srgb, var(--sp-success) 12%, transparent); border-color: color-mix(in srgb, var(--sp-success) 40%, transparent); }
+.sp-note.warn { background: color-mix(in srgb, #F59E0B 14%, transparent); border-color: color-mix(in srgb, #F59E0B 45%, transparent); }
+.sp-note.bad { background: color-mix(in srgb, var(--sp-danger) 12%, transparent); border-color: color-mix(in srgb, var(--sp-danger) 45%, transparent); }
+.sp-note code { background: color-mix(in srgb, var(--text-secondary) 18%, transparent); padding: 1px 6px; border-radius: 6px; font-size: 12px; }
+.sp-skeleton { border-radius: 14px; background: linear-gradient(90deg, color-mix(in srgb, var(--text-secondary) 12%, transparent) 25%, color-mix(in srgb, var(--text-secondary) 24%, transparent) 50%, color-mix(in srgb, var(--text-secondary) 12%, transparent) 75%); background-size: 200% 100%; animation: sp-shimmer 1.3s linear infinite; }
+.sp-qcard { padding: 12px 14px; border-radius: 14px; border: 2px solid var(--border-color); background: color-mix(in srgb, var(--bg-card) 75%, transparent); transition: border-color .15s, background .15s; }
+.sp-qcard.on { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, var(--bg-card)); }
+.sp-num { display: inline-grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; background: var(--accent-vivid); color: #fff; font-size: 12px; font-weight: 800; }
+.sp-opt-prev { display: flex; align-items: center; gap: 8px; font-size: 13px; padding: 4px 8px; border-radius: 8px; background: color-mix(in srgb, var(--text-secondary) 8%, transparent); }
+.sp-opt-prev b { width: 18px; color: var(--text-secondary); }
+.sp-opt-prev.right { background: color-mix(in srgb, var(--sp-success) 16%, transparent); }
+.sp-opt-prev.right b { color: var(--sp-success); }
+.sp-opt-prev em { margin-left: auto; font-style: normal; font-size: 11px; font-weight: 700; color: var(--sp-success); }
+@keyframes sp-shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
+@media (prefers-reduced-motion: reduce) { .sp-skeleton { animation: none; } }

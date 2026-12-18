@@ -4,7 +4,6 @@ import { generateQuestions, AI_PROVIDERS } from '../services/questionService.js'
 import { getGenerationQueue } from '../services/generationQueue.js'
 import { stripObject } from '../utils/sanitize.js'
 import { checkRoomOwnership } from '../utils/roomOwnership.js'
-import { logApproval, logDecisions } from '../services/questionReviewService.js'
 
 const router = express.Router()
 
@@ -35,7 +34,9 @@ router.post('/generate', authorize('teacher'), requireApprovedTeacher, async (re
       numQuestions = 2, 
       difficulty = 'medium',
       provider = 'minimax',
-      questionTypeMix = null
+      questionTypeMix = null,
+      typeCounts = null,
+      sets = 2
     } = config || {}
 
     if (!transcript || transcript.trim().length === 0) {
@@ -45,7 +46,7 @@ router.post('/generate', authorize('teacher'), requireApprovedTeacher, async (re
       })
     }
 
-    const jobConfig = { numQuestions, difficulty, provider, questionTypeMix }
+    const jobConfig = { numQuestions, difficulty, provider, questionTypeMix, typeCounts, sets }
 
     // Async path (Redis/BullMQ): enqueue and return a jobId immediately, freeing the connection.
     // The client polls GET /questions/jobs/:jobId for the result.
@@ -55,8 +56,7 @@ router.post('/generate', authorize('teacher'), requireApprovedTeacher, async (re
         'generate',
         { transcript, config: jobConfig, requestedBy: String(req.user._id) },
         {
-          attempts: 2,
-          backoff: { type: 'exponential', delay: 3000 },
+          attempts: 1, // the client retries once itself; a queue retry (+3 s backoff) only doubled the wait
           removeOnComplete: { age: 900 }, // keep the result ~15 min so the client can poll it
           removeOnFail: { age: 900 }
         }
@@ -70,8 +70,8 @@ router.post('/generate', authorize('teacher'), requireApprovedTeacher, async (re
     console.log(`Generated ${questions.length} questions successfully`)
     res.json({ success: true, questions })
   } catch (error) {
-    console.error('Question generation error:', error)
-    res.status(500).json({
+    console.error('Question generation error:', error?.message || error)
+    res.status(error?.userMessage ? (Number(error.status) >= 400 && Number(error.status) < 600 && ![401, 403].includes(Number(error.status)) ? Number(error.status) : 502) : 500).json({
       success: false,
       error: error.message || 'Failed to generate questions'
     })
@@ -107,6 +107,31 @@ router.get('/jobs/:jobId', authorize('teacher'), requireApprovedTeacher, async (
   }
 })
 
+// Save a whole generated set in one request (up to 300 questions)
+router.post('/bulk', authorize('teacher'), requireApprovedTeacher, async (req, res) => {
+  try {
+    const { roomId, questions } = req.body || {}
+    if (!roomId || !Array.isArray(questions) || !questions.length || questions.length > 300) {
+      return res.status(400).json({ error: 'roomId and 1 to 300 questions are required' })
+    }
+    const Room = (await import('../models/Room.js')).default
+    const Question = (await import('../models/Question.js')).default
+    const own = checkRoomOwnership(await Room.findById(roomId), req.user._id)
+    if (!own.ok) return res.status(own.status).json({ error: own.error })
+    const clean = (t) => String(t || '').replace(/<[^>]*>/g, '')
+    const saved = await Question.insertMany(questions.map(q => ({
+      roomId, type: q.type, question: clean(q.question), explanation: clean(q.explanation),
+      options: (q.options || []).map(o => ({ text: clean(o.text), isCorrect: !!o.isCorrect })),
+      timeToAnswer: q.timeToAnswer, points: q.points, segmentIndex: q.segmentIndex || 0,
+      status: 'approved', createdBy: req.user._id
+    })))
+    res.status(201).json({ success: true, questions: saved })
+  } catch (error) {
+    console.error('Bulk save error:', error)
+    res.status(500).json({ error: 'Failed to save the questions' })
+  }
+})
+
 // Create a question (for manual creation)
 // Authorization: teacher only
 router.post('/', authorize('teacher'), requireApprovedTeacher, async (req, res) => {
@@ -117,12 +142,11 @@ router.post('/', authorize('teacher'), requireApprovedTeacher, async (req, res) 
       type, 
       question, 
       options, 
-      explanation = '',
       timeToAnswer = 30, 
       points = 100,
       status = 'approved',
       segmentIndex = 0,
-      review = null
+      launch = false
     } = req.body
 
     if (!roomId || !type || !question || !options) {
@@ -142,22 +166,26 @@ router.post('/', authorize('teacher'), requireApprovedTeacher, async (req, res) 
     // The frontend renders these as React text nodes, which auto-escape at
     // render time, so entity-encoding here is unnecessary and would show
     // literally (e.g. &quot;) on the student side.
-    const sanitizedData = stripObject({ roomId, type, question, options, explanation, timeToAnswer, points, status, segmentIndex })
+    const sanitizedData = stripObject({ roomId, type, question, options, timeToAnswer, points, status, segmentIndex })
 
     const newQuestion = new Question(sanitizedData)
 
     await newQuestion.save()
 
-    // An AI-generated question launched from an approval pop-up carries its review metadata (the
-    // generated original, batch and position). Log it without holding up the launch; logApproval
-    // never throws.
-    if (review) {
-      logApproval(review, newQuestion.toObject(), { roomId: room._id, teacherId: req.user._id })
+    // launch:true -> send it to every student in the room right now, from here (one hop, no browser round-trip).
+    let launched = false, blocked = false
+    if (launch === true && status === 'approved') {
+      try {
+        const r = await req.app.get('liveUpdates')?.launchQuestion?.(room, newQuestion)
+        launched = !!r?.launched; blocked = !!r?.blocked
+      } catch (e) { console.error('launchQuestion failed (client will fall back to the socket):', e?.message) }
     }
 
     res.status(201).json({
       success: true,
-      question: newQuestion
+      question: newQuestion,
+      launched,
+      blocked
     })
   } catch (error) {
     console.error('Error creating question:', error)
@@ -168,28 +196,37 @@ router.post('/', authorize('teacher'), requireApprovedTeacher, async (req, res) 
   }
 })
 
-// POST /api/questions/reviews - Log generated questions the teacher rejected or skipped
-// Body: { roomId, entries: [{ decision: 'rejected'|'skipped', generated, batchId, position, source, segmentIndex }] }
-// Authorization: the room's owning teacher. Approvals are logged by POST /questions instead.
-router.post('/reviews', authorize('teacher'), requireApprovedTeacher, async (req, res) => {
+// GET /api/questions/live?roomId=xxx - the question that is live RIGHT NOW (students: answers stripped).
+// Lets a student whose socket dropped (or who returned to the tab / joined late) recover the open question
+// with the time that is really left, instead of needing a refresh. 204-style: { live: false } when none.
+router.get('/live', async (req, res) => {
   try {
-    const { roomId, entries } = req.body || {}
-    if (!roomId || !Array.isArray(entries) || entries.length === 0 || entries.length > 50) {
-      return res.status(400).json({ error: 'roomId and 1-50 entries are required' })
-    }
-
+    const { roomId } = req.query
+    if (!roomId) return res.status(400).json({ error: 'roomId is required' })
+    const Question = (await import('../models/Question.js')).default
     const Room = (await import('../models/Room.js')).default
-    const room = await Room.findById(roomId)
-    const ownership = checkRoomOwnership(room, req.user._id)
-    if (!ownership.ok) {
-      return res.status(ownership.status).json({ error: ownership.error })
+    const RoomMember = (await import('../models/RoomMember.js')).default
+    const room = await Room.findById(roomId).select('teacher currentQuestion currentQuestionAt endedAt').lean()
+    if (!room) return res.status(404).json({ error: 'Room not found' })
+    const isTeacher = String(room.teacher) === String(req.user._id)
+    if (!isTeacher && !(await RoomMember.exists({ roomId, studentId: req.user._id }))) {
+      return res.status(403).json({ error: 'Not authorized for this room' })
     }
-
-    const logged = await logDecisions(entries, { roomId: room._id, teacherId: req.user._id })
-    res.status(201).json({ success: true, logged })
+    if (!room.currentQuestion || !room.currentQuestionAt || room.endedAt) return res.json({ success: true, live: false })
+    const q = await Question.findById(room.currentQuestion).lean()
+    if (!q || q.status !== 'approved') return res.json({ success: true, live: false })
+    const total = q.timeToAnswer || 30
+    const elapsed = (Date.now() - new Date(room.currentQuestionAt).getTime()) / 1000
+    const remaining = Math.ceil(total - elapsed)
+    if (remaining <= 0) return res.json({ success: true, live: false })
+    const { explanation, options, ...rest } = q
+    res.json({
+      success: true, live: true, remaining,
+      question: { ...rest, options: Array.isArray(options) ? options.map(({ isCorrect, ...o }) => o) : options }
+    })
   } catch (error) {
-    console.error('Error logging question reviews:', error)
-    res.status(500).json({ success: false, error: 'Failed to log question reviews' })
+    console.error('Error fetching live question:', error)
+    res.status(500).json({ success: false, error: 'Failed to fetch live question' })
   }
 })
 

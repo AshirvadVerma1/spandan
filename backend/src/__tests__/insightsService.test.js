@@ -26,6 +26,15 @@ describe('computeInsights', () => {
   const T = computeInsights({ room, questions, responses, members, transcripts, usersById, forTeacher: true })
   const S = computeInsights({ room, questions, responses, members, transcripts, usersById, forTeacher: false })
 
+  it('teacher payload carries the Classroom Copilot summary; the student payload never does', () => {
+    expect(T.summary.strengths.map((q) => q.label)).toEqual(['Q1'])      // Q1 100%
+    expect(T.summary.struggles.map((q) => q.label)).toEqual(['Q3'])      // Q3 25%
+    expect(T.summary.hardestQuestion).toMatchObject({ id: 'q3', n: 3, correctRate: 25 })
+    expect(T.summary.participationHealth).toMatchObject({ level: 'high', rate: 91 })
+    expect(T.summary.recommendation).toBe('Review Q3 before moving to the next topic.')
+    expect(S.summary).toBeUndefined()
+  })
+
   it('totals and funnel', () => {
     expect(T.totals.questions).toBe(3)
     expect(T.totals.responses).toBe(28)

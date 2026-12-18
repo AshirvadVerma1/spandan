@@ -24,6 +24,11 @@ const FLUSH_MAX = Number(process.env.RESPONSE_FLUSH_MAX) || 500
 let buffer = []
 let flushTimer = null
 let shutdownHooked = false
+let externalShutdown = false // PR-1: index.js owns SIGTERM and calls flushNow() itself
+
+// When the main server runs its own ordered shutdown it flushes this buffer as one of its steps, so
+// the lazy process.exit(0) hook below must not race it (it would cut in-flight requests).
+export function useExternalShutdown() { externalShutdown = true }
 
 export function isBatchEnabled() {
   return (process.env.RESPONSE_BATCH || 'off').toLowerCase() === 'on'
@@ -70,7 +75,7 @@ export async function flushNow() {
 // in-flight buffer. Registered lazily on first use, so when batching is OFF the process's shutdown
 // behavior is entirely unchanged (the main backend has no other signal handlers).
 function ensureShutdownHook() {
-  if (shutdownHooked) return
+  if (shutdownHooked || externalShutdown) return
   shutdownHooked = true
   const graceful = async () => {
     const force = setTimeout(() => process.exit(0), 2000) // never hang shutdown on a slow flush

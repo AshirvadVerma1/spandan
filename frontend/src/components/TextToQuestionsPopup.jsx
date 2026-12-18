@@ -1,6 +1,7 @@
 import React, { useState } from 'react'
 import { FileText, X, Check, ListChecks, Timer, Star, Target, Hash, Hourglass, Sparkles } from 'lucide-react'
 import { Ico } from './icons'
+import { countsFromSettings } from '../lib/typeCounts'
 
 function TextToQuestionsPopup({ isOpen, onClose, onGenerate, roomSettings, isGenerating = false, initialText = '' }) {
   // Seed from initialText so a retry after a failed generation reopens with the text intact. The
@@ -25,18 +26,18 @@ function TextToQuestionsPopup({ isOpen, onClose, onGenerate, roomSettings, isGen
     if (mode === 'TF') {
       return (
         <span style={{ color: '#10b981', fontWeight: '600' }}>
-          TF: 100%
+          True / False only
         </span>
       )
     }
-    const mix = roomSettings.questionTypeMix || { MCQ: 0, TF: 100, MSQ: 0 }
+    const mix = countsFromSettings(roomSettings)
     return (
       <>
-        <span style={{ color: 'var(--accent)', fontWeight: '600' }}>MCQ: {mix.MCQ}%</span>
+        <span style={{ color: 'var(--accent)', fontWeight: '600' }}>MCQ: {mix.MCQ}</span>
         <span style={{ color: '#6b7280' }}> | </span>
-        <span style={{ color: '#10b981', fontWeight: '600' }}>TF: {mix.TF}%</span>
+        <span style={{ color: '#10b981', fontWeight: '600' }}>TF: {mix.TF}</span>
         <span style={{ color: '#6b7280' }}> | </span>
-        <span style={{ color: '#8b5cf6', fontWeight: '600' }}>MSQ: {mix.MSQ}%</span>
+        <span style={{ color: '#8b5cf6', fontWeight: '600' }}>MSQ: {mix.MSQ}</span>
       </>
     )
   }
@@ -234,7 +235,7 @@ function TextToQuestionsPopup({ isOpen, onClose, onGenerate, roomSettings, isGen
               <span style={{ fontSize: '14px', display: 'inline-flex', color: 'var(--text-secondary)' }}><Hash size={15} aria-hidden="true" /></span>
               <span style={{ fontSize: '13px', color: 'var(--text-secondary)' }}>Count:</span>
               <span style={{ fontSize: '13px', fontWeight: '600', color: 'var(--text-primary)' }}>
-                {roomSettings.questionsPerSegment || 2} questions
+                {Object.values(countsFromSettings(roomSettings)).reduce((a, b) => a + b, 0)} questions
               </span>
             </div>
           </div>

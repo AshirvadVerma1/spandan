@@ -9,13 +9,23 @@ import dotenv from 'dotenv'
 import mongoose from 'mongoose'
 import { createAdapter } from '@socket.io/redis-adapter'
 import { FailoverStore } from './middleware/rateLimitStore.js'
+import { authenticate } from './middleware/auth.js'
 // isRedisReady (configured AND connected) guards the per-request Redis calls below: a disconnected
 // client queues commands, which would hang an answer submit until Redis returns.
 import { initRedis, isRedisReady } from './config/redis.js'
+import { AI_PROVIDERS } from './config.js'
+import { geminiConfigured, checkGemini } from './services/geminiQuiz.js'
+import { minimaxConfigured } from './services/minimaxQuiz.js'
 import { canJoinRoom } from './services/roomJoinAuthz.js'
 import { computeRanked } from './services/leaderboardAgg.js'
 import { computeRankedIncremental, invalidateLeaderboardCache } from './services/leaderboardCache.js'
 import { buildStudentBoard } from './services/anonymizeLeaderboard.js'
+import { setRedisProbe, setSingleInstanceProbe, loadFlags, logFlags, flagsForHealth, isEnabled } from './config/featureFlags.js'
+import { buildHealth, buildReadiness, redisState } from './services/health.js'
+import { createShutdown } from './services/shutdown.js'
+import { useExternalShutdown, flushNow as flushResponseBuffer } from './services/responseBuffer.js'
+import { getAnswerQueue } from './services/answerQueue.js'
+import { getOneGoService } from './services/oneGoService.js'
 
 // Import routes
 import authRoutes from './routes/auth.js'
@@ -24,6 +34,7 @@ import questionRoutes from './routes/questions.js'
 import transcriptionRoutes from './routes/transcription.js'
 import transcriptRoutes from './routes/transcripts.js'
 import responseRoutes from './routes/responses.js'
+import oneGoRoutes, { batchRouter as oneGoBatchRoutes } from './routes/oneGo.js'
 import researchRoutes from './routes/research.js'
 import adminRoutes from './routes/admin.js'
 
@@ -32,7 +43,6 @@ import './models/index.js'
 
 dotenv.config()
 
-const BASE_PATH = process.env.BASE_PATH || ''
 const CORS_ORIGINS = (process.env.CORS_ORIGINS || 'http://localhost:5173,http://localhost:3001').split(',').map(s => s.trim())
 
 // Request timeout middleware - defined BEFORE use due to hoisting
@@ -41,7 +51,8 @@ const requestTimeout = (req, res, next) => {
   // 10- or 30-minute session) that can take minutes, so those routes get a much
   // longer timeout. Everything else keeps the tight 30s cap.
   const isGeneration = req.path.startsWith('/api/questions/generate')
-  const timeoutMs = isGeneration ? 300000 : 30000 // 5 min for generation, 30s otherwise
+  const isTranscribe = req.path.startsWith('/api/transcription')
+  const timeoutMs = isGeneration ? 1200000 : isTranscribe ? 330000 : 30000 // 20 min generation (up to 600 questions), ~2 min Whisper, 30s otherwise
 
   req.setTimeout(timeoutMs, () => {
     if (!res.headersSent) {
@@ -84,6 +95,12 @@ const io = new Server(httpServer, {
 // balancer. Top-level await (ESM entry module) so setup below can branch on redis.enabled.
 const redis = await initRedis()
 const INSTANCE_ID = String(process.pid)
+// PR-1 — flags are read once here (after dotenv + Redis init) and logged. They need to know whether
+// Redis is usable RIGHT NOW, so the probe is the live readiness check.
+setRedisProbe(isRedisReady)
+setSingleInstanceProbe(() => !redis.enabled) // no REDIS_URL = single-instance mode: One Go may use process memory
+loadFlags()
+logFlags()
 if (redis.enabled) {
   io.adapter(createAdapter(redis.pubClient, redis.subClient))
   console.log('[socket.io] Redis adapter attached (instance ' + INSTANCE_ID + ')')
@@ -305,7 +322,19 @@ async function getCachedStudentRank(roomId, studentId) {
   return { rank: state.rankByStudent?.get(String(studentId)) ?? null, totalParticipants: state.total ?? null }
 }
 
+// Launch a just-saved question to the room straight from the REST handler (POST /questions with launch:true),
+// so the teacher's Approve no longer waits for: save -> reply to the browser -> socket emit -> owner lookup -> emit.
+async function launchQuestionToRoom(room, question) {
+  if (await liveLaunchBlocked(room)) return { launched: false, blocked: true }
+  const plain = JSON.parse(JSON.stringify(question)) // ObjectIds/dates -> plain JSON, same shape the socket path sent
+  const qId = plain._id || plain.id
+  io.to(room.code).emit('new_question', sanitizeQuestionForStudents(plain)) // emit FIRST ...
+  if (qId) setLiveQuestion(room._id, qId)                                   // ... bookkeeping after (fire-and-forget)
+  return { launched: true }
+}
+
 app.set('liveUpdates', {
+  launchQuestion: launchQuestionToRoom,
   scheduleCounts: scheduleCountsBroadcast,
   scheduleSegmentFold, // triggered by the REST POST /responses/leaderboard/:roomId/segment-done
   refreshLeaderboardNow,
@@ -372,6 +401,9 @@ app.use(cors({
   origin: process.env.FRONTEND_URL || 'http://localhost:5173',
   credentials: true
 }))
+// Audio chunks are base64 WAV (about 43 KB per second): the 10 MB general limit stopped a long segment with
+// "payload too large". Transcription gets its own, larger limit (parsed first, so the general parser skips it).
+app.use('/api/transcription', express.json({ limit: process.env.TRANSCRIBE_BODY_LIMIT || '60mb' }))
 app.use(express.json({ limit: '10mb' }))
 app.use('/api/', apiLimiter)           // general /api/ routes
 app.use('/api/auth/', authLimiter)     // auth routes
@@ -388,18 +420,50 @@ app.use('/api/rooms', roomRoutes)
 app.use('/api/questions', questionRoutes)
 app.use('/api/transcription', transcriptionRoutes)
 app.use('/api/transcripts', transcriptRoutes)
+// One Go: the batch route is mounted first and answers 404 while ONE_GO is off; all other
+// /api/responses routes (and the legacy POST /api/responses) are untouched.
+app.use('/api/responses/batch', oneGoBatchRoutes)
+app.use('/api/one-go', oneGoRoutes)
 app.use('/api/responses', responseRoutes)
 app.use('/api/research', researchRoutes)
 app.use('/api/admin', adminRoutes)
 
-// Health check
-app.get('/api/health', (req, res) => {
-  res.json({ 
-    status: 'ok', 
-    version: '0.5.0',
-    timestamp: new Date().toISOString(),
-    mongodb: mongoose.connection.readyState === 1 ? 'connected' : 'disconnected'
+// Health check. Every legacy field is kept (status, version, timestamp, mongodb); PR-1 adds redis,
+// commit, uptimeSec and flags (and the answer-queue depth when the queue is on).
+const healthState = () => ({
+  version: '0.5.0',
+  mongoReadyState: mongoose.connection.readyState,
+  redis: redisState({ configured: !!process.env.REDIS_URL, ready: isRedisReady() }),
+  commit: process.env.GIT_SHA,
+  uptimeSec: process.uptime()
+})
+
+app.get('/api/health', async (req, res) => {
+  let queueDepth
+  if (isEnabled('answerQueue')) {
+    try { queueDepth = await (await getAnswerQueue())?.depth() } catch { /* health must never fail on this */ }
+  }
+  res.json({ ...buildHealth({ ...healthState(), flags: flagsForHealth(), queueDepth }), ai: { minimax: minimaxConfigured() ? 'key_found' : 'missing', gemini: geminiConfigured() ? 'key_found' : 'missing' } })
+})
+
+// Tells the UI which features are ON, so the One Go button/screens only appear when the server has it.
+app.get('/api/features', authenticate, (req, res) => {
+  res.json({
+    answerQueue: isEnabled('answerQueue'),
+    oneGo: isEnabled('oneGo'),
+    // which AI providers have a key (Gemini = "google"), so the teacher dialog can offer Generate with AI
+    aiProviders: [
+      ...(minimaxConfigured() ? [{ id: 'minimax', name: 'MiniMax' }] : []),
+      ...(geminiConfigured() ? [{ id: 'google', name: 'Gemini' }] : []),
+      ...Object.entries(AI_PROVIDERS).filter(([id, v]) => id !== 'google' && id !== 'minimax' && v.enabled).map(([id, v]) => ({ id, name: v.name }))
+    ]
   })
+})
+
+// Readiness for the deploy script only: 503 when Mongo (or Redis, when configured) is not ready.
+app.get('/api/health/ready', (req, res) => {
+  const r = buildReadiness(healthState())
+  res.status(r.statusCode).json(r.body)
 })
 
 // Socket.IO connection handling
@@ -467,15 +531,36 @@ function scheduleSocketExpiry(socket) {
 // Returns the room doc when the socket is the room's teacher-owner, else null. Returning the room
 // (not just a bool) lets callers use room._id (e.g. to mark the current question) without re-looking
 // it up; truthiness of the result is still a valid owner check.
+// The room lookup is cached for a short time: a launch used to wait for a Mongo read here, which is slow
+// exactly when the database is busy with a burst of answers. Ownership of a room never changes, so this is safe.
+const ownerRoomCache = new Map() // roomCode -> { room, at }
+const OWNER_CACHE_MS = Number(process.env.OWNER_CACHE_MS) || 60000
 async function verifyRoomOwner(socket, roomCode) {
   if (socket.data?.role !== 'teacher' || !roomCode) return null
   try {
-    const Room = (await import('./models/Room.js')).default
-    const room = await Room.findByCode(roomCode)
+    let hit = ownerRoomCache.get(roomCode)
+    if (!hit || Date.now() - hit.at > OWNER_CACHE_MS) {
+      const Room = (await import('./models/Room.js')).default
+      const room = await Room.findByCode(roomCode)
+      hit = { room, at: Date.now() }
+      if (room) ownerRoomCache.set(roomCode, hit); else ownerRoomCache.delete(roomCode)
+    }
+    const room = hit.room
     return (room && room.teacher.toString() === String(socket.data.userId)) ? room : null
   } catch {
     return null
   }
+}
+
+
+// One active delivery mode per room: while a One Go set is open the teacher cannot launch a live
+// question (two modes at once confuse students and the answer guards).
+async function liveLaunchBlocked(room) {
+  if (!isEnabled('oneGo')) return false
+  try {
+    const svc = await getOneGoService()
+    return !!svc && await svc.isRoomBusy(String(room._id)) // memoised 2 s: never slows down a live launch
+  } catch { return false }
 }
 
 // Video mode: the teacher periodically broadcasts their current playback position. Students use it as
@@ -506,7 +591,7 @@ async function setLiveQuestion(roomId, questionId) {
     }
     // The incoming poll is now live — clear any stale closeAt (e.g. if it is being re-launched).
     await Question.updateOne({ _id: questionId }, { $set: { closeAt: null } })
-    await Room.updateOne({ _id: roomId }, { currentQuestion: questionId })
+    await Room.updateOne({ _id: roomId }, { currentQuestion: questionId, currentQuestionAt: new Date() })
     // Refresh the shared room-live cache so POST /responses can check the live poll without a Mongo
     // read per submit (see services/roomLiveCache.js). Launch is the sole writer of this value.
     const { setRoomLive } = await import('./services/roomLiveCache.js')
@@ -664,13 +749,14 @@ io.on('connection', (socket) => {
   socket.on('question:start', async (data) => {
     const room = await verifyRoomOwner(socket, data?.roomCode)
     if (!room) return
-    if (data.questionId) setLiveQuestion(room._id, data.questionId)
+    if (await liveLaunchBlocked(room)) { socket.emit('room:error', { error: 'A One Go set is open — end it before launching a live question' }); return }
     io.to(data.roomCode).emit('question:started', {
       questionId: data.questionId,
       question: sanitizeQuestionForStudents(data.question),
       timer: data.timer,
       startTime: Date.now()
     })
+    if (data.questionId) setLiveQuestion(room._id, data.questionId)
   })
 
   socket.on('question:end', async (data) => {
@@ -688,10 +774,11 @@ io.on('connection', (socket) => {
       console.warn('new_question rejected — not the room owner:', socket.id)
       return
     }
+    if (await liveLaunchBlocked(room)) { socket.emit('room:error', { error: 'A One Go set is open — end it before launching a live question' }); return }
     if (data.question) {
       const qId = data.question._id || data.question.id
-      if (qId) setLiveQuestion(room._id, qId)
       io.to(data.roomCode).emit('new_question', sanitizeQuestionForStudents(data.question))
+      if (qId) setLiveQuestion(room._id, qId)
     }
   })
 
@@ -785,5 +872,39 @@ const startServer = async () => {
 }
 
 startServer().catch(console.error)
+
+// PR-1 — ordered graceful shutdown (SIGTERM from pm2, SIGINT from a terminal). The answer-queue
+// worker (PR-2) is started once Redis is ready and drains even when the flag is OFF, so a rollback
+// never strands entries; it is stopped (with a final drain) as one of the shutdown steps.
+useExternalShutdown() // this block now owns SIGTERM; the buffer is flushed as a step below
+let queueWorker = null
+if (redis.enabled) {
+  getAnswerQueue().then(q => { if (q) queueWorker = q.startWorker() }).catch(e => console.error('[answer-queue] worker start failed:', e?.message))
+}
+// Boot check (does not block start-up): tells you right away whether Gemini will work.
+if (minimaxConfigured()) console.log('[ai] MiniMax key found (checked when the teacher opens Send One Go)')
+if (geminiConfigured()) checkGemini().then(r => console.log(r.ok ? `[ai] ${r.message}` : `[ai] WARNING: ${r.message}`)).catch(() => {})
+{
+  const have = ['SARVAM_API_KEY', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY'].filter(k => (process.env[k] || '').trim())
+  if (have.length) console.log(`[ai] ${have.join(', ')} found: AI question generation is on`)
+  if (!minimaxConfigured() && !geminiConfigured() && !have.length) console.log('[ai] WARNING: no AI key in backend/.env (set one of SARVAM_API_KEY, GOOGLE_API_KEY, MINIMAX_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, then restart the backend). Question generation is OFF until then.')
+}
+
+// A stray rejected promise must not take the whole server down (Node would exit by default). Log it.
+process.on('unhandledRejection', (reason) => console.error('[unhandledRejection]', reason?.stack || reason))
+
+const shutdown = createShutdown({
+  server: httpServer,
+  onClosing: () => io.local.disconnectSockets(true), // this instance only (the Redis adapter would reach others)
+  timeoutMs: Number(process.env.SHUTDOWN_TIMEOUT_MS) || 10000,
+  steps: [
+    ['answer buffer', () => flushResponseBuffer()],
+    ['answer queue', async () => { if (queueWorker) await queueWorker.stop() }],
+    ['socket.io', () => new Promise(r => { try { io.close(() => r()) } catch { r() } })],
+    ['mongodb', () => mongoose.connection.close()]
+  ]
+})
+process.once('SIGTERM', () => shutdown('SIGTERM'))
+process.once('SIGINT', () => shutdown('SIGINT'))
 
 export { app, io }

@@ -18,21 +18,6 @@ const escapeHtml = (str) => {
   return str.replace(/[&<>"'`]/g, (char) => htmlEscapes[char] || char)
 }
 
-const unescapeHtml = (str) => {
-  if (typeof str !== 'string') return str
-  
-  const htmlUnescapes = {
-    '&amp;': '&',
-    '&lt;': '<',
-    '&gt;': '>',
-    '&quot;': '"',
-    '&#x27;': "'",
-    '&#x60;': '`'
-  }
-  
-  return str.replace(/&(amp|lt|gt|quot|#x27|#x60);/g, (match) => htmlUnescapes[match] || match)
-}
-
 /**
  * Sanitize a string for safe display
  * @param {string} input - The input string to sanitize

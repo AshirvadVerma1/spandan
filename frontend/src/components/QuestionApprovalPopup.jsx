@@ -1,13 +1,12 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react'
+import React, { useState, useEffect } from 'react'
 import QuestionEditor from './QuestionEditor'
 import { FileText, Check, Pencil, X } from 'lucide-react'
 import { Ico } from './icons'
 import useLiveQuestionTimer from '../hooks/useLiveQuestionTimer'
 import LiveTimerChip from './LiveTimerChip'
 import QuestionNavPills from './QuestionNavPills'
-import { newReviewBatchId } from '../lib/reviewBatchId'
 
-function QuestionApprovalPopup({ questions, onApprove, onReject, onSkip, onClose, onComplete }) {
+function QuestionApprovalPopup({ questions, onApprove, onReject, onClose, onComplete }) {
   const [currentIndex, setCurrentIndex] = useState(0)
   const [pendingQuestions, setPendingQuestions] = useState(questions || [])
   const [status, setStatus] = useState({}) // index -> 'launched' | 'rejected'
@@ -20,24 +19,6 @@ function QuestionApprovalPopup({ questions, onApprove, onReject, onSkip, onClose
     setStatus({})
   }, [questions])
 
-  // Review log: `questions` keeps each question exactly as generated (edits only touch
-  // pendingQuestions), so every decision can be reported with its original.
-  const batchId = useMemo(() => newReviewBatchId(), [questions])
-  const skipsReportedRef = useRef(null)
-  const reviewMeta = (i) => ({ generated: (questions || [])[i], batchId, position: i })
-  // Questions still undecided when the pop-up closes are reported once as skipped. A caller that has
-  // just decided a question passes the updated status, since `status` only catches up on re-render.
-  const reportSkipped = (st = status) => {
-    if (skipsReportedRef.current === batchId) return
-    skipsReportedRef.current = batchId
-    const skipped = pendingQuestions.map((_, i) => i).filter((i) => !st[i]).map(reviewMeta)
-    if (skipped.length && onSkip) onSkip(skipped)
-  }
-  const handleClose = () => {
-    reportSkipped()
-    onClose()
-  }
-
   // Leave edit mode whenever we move to a different question.
   useEffect(() => { setIsEditing(false) }, [currentIndex])
 
@@ -46,8 +27,7 @@ function QuestionApprovalPopup({ questions, onApprove, onReject, onSkip, onClose
     setPendingQuestions(prev => prev.map((q, i) => (i === currentIndex ? updated : q)))
 
   // All questions reviewed - call onComplete instead of just onClose
-  const finish = (st = status) => {
-    reportSkipped(st)
+  const finish = () => {
     if (onComplete) onComplete()
     else onClose()
   }
@@ -72,7 +52,7 @@ function QuestionApprovalPopup({ questions, onApprove, onReject, onSkip, onClose
   const handleApprove = () => {
     if (status[currentIndex]) return // already launched or rejected - never launch twice
     const current = pendingQuestions[currentIndex]
-    onApprove(current, reviewMeta(currentIndex))
+    onApprove(current)
     setStatus(prev => ({ ...prev, [currentIndex]: 'launched' }))
     // Start (or replace) the timer when the question is launched
     timer.start(currentIndex, current?.timeToAnswer || defaultTimeToAnswer)
@@ -80,12 +60,12 @@ function QuestionApprovalPopup({ questions, onApprove, onReject, onSkip, onClose
 
   const handleReject = () => {
     if (status[currentIndex]) return
-    onReject(pendingQuestions[currentIndex], reviewMeta(currentIndex))
+    onReject(pendingQuestions[currentIndex])
     const st = { ...status, [currentIndex]: 'rejected' }
     setStatus(st)
     const next = nextUnhandled(currentIndex, st)
     if (next !== -1) setCurrentIndex(next)
-    else if (!timer.isActive) finish(st) // a live question's timer still running closes the pop-up when it ends
+    else if (!timer.isActive) finish() // a live question's timer still running closes the pop-up when it ends
   }
 
   const moveToNext = () => {
@@ -181,7 +161,7 @@ function QuestionApprovalPopup({ questions, onApprove, onReject, onSkip, onClose
               </button>
             )}
             <button
-              onClick={handleClose}
+              onClick={onClose}
               style={{
                 background: 'transparent',
                 border: 'none',
@@ -330,7 +310,7 @@ function QuestionApprovalPopup({ questions, onApprove, onReject, onSkip, onClose
               </button>
             ) : (
               <button
-                onClick={handleClose}
+                onClick={onClose}
                 style={{
                   flex: 1,
                   padding: '14px',

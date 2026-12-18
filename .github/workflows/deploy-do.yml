@@ -4,6 +4,11 @@ name: Deploy to DigitalOcean (manual)
 # Separate from deploy.yml (which targets the old shared host). Run from the
 # GitHub Actions tab -> "Deploy to DigitalOcean (manual)" -> Run workflow.
 #
+# PR-1 (safe rollout): the job remembers the running commit, deploys, then polls
+# /api/health/ready for up to 60 s. If the new build is not healthy it checks out the previous
+# commit, rebuilds, reloads and FAILS the job, so a broken release is rolled back automatically.
+# See docs/RELEASE.md for the manual steps.
+#
 # Required secret: DO_SSH_KEY = private half of the deploy key whose public half
 # is in the `spandan` user's ~/.ssh/authorized_keys on the Droplet.
 
@@ -23,24 +28,54 @@ jobs:
           chmod 600 ~/.ssh/id_ed25519
           ssh-keyscan -H 159.89.169.149 >> ~/.ssh/known_hosts
 
-      - name: Deploy
+      - name: Deploy (health-checked, auto-rollback)
         run: |
           ssh -i ~/.ssh/id_ed25519 spandan@159.89.169.149 bash << 'DEPLOY'
             set -e
             cd /var/www/spandan
+            PORT_HEALTH="${PORT:-3001}"
+            READY_URL="http://127.0.0.1:${PORT_HEALTH}/api/health/ready"
+
+            build_and_reload() {
+              echo "==> Installing dependencies (workspaces)..."
+              npm install --no-audit --no-fund
+              echo "==> Building frontend..."
+              npm run build
+              echo "==> Reloading pm2 processes (GIT_SHA=$(git rev-parse --short HEAD))..."
+              GIT_SHA="$(git rev-parse --short HEAD)" npx pm2 reload all --update-env
+            }
+
+            wait_ready() {
+              for i in $(seq 1 30); do
+                if curl -fsS "$READY_URL" > /dev/null 2>&1; then return 0; fi
+                sleep 2
+              done
+              return 1
+            }
+
+            PREV="$(git rev-parse HEAD)"
+            echo "==> Previous commit: $PREV"
 
             echo "==> Pulling latest code..."
             git pull origin main
 
-            echo "==> Installing dependencies (workspaces)..."
-            npm install --no-audit --no-fund
+            if ! build_and_reload; then
+              echo "!! Build or reload failed - rolling back"
+              git checkout -f "$PREV"
+              build_and_reload || true
+              exit 1
+            fi
 
-            echo "==> Building frontend..."
-            npm run build
-
-            echo "==> Restarting pm2 processes..."
-            npx pm2 restart all --update-env
-
-            echo "==> Deployment complete."
-            npx pm2 status
+            echo "==> Waiting for $READY_URL (up to 60 s)..."
+            if wait_ready; then
+              echo "==> Healthy. Deployment complete."
+              npx pm2 status
+            else
+              echo "!! Health check failed - rolling back to $PREV"
+              git checkout -f "$PREV"
+              build_and_reload || true
+              wait_ready || echo "!! Previous build is not ready either - follow docs/RELEASE.md"
+              npx pm2 status || true
+              exit 1
+            fi
           DEPLOY
