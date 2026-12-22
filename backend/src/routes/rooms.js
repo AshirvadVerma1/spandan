@@ -137,14 +137,14 @@ router.put('/:id', authenticate, authorize('teacher'), requireApprovedTeacher, v
     }
 
     // Prevent reactivating an ended room
-    if (room.endedAt && req.body.isActive === true) {
+    if (room.endedAt && req.validatedBody.isActive === true) {
       return res.status(400).json({ error: 'Cannot reactivate an ended room' })
     }
 
-    const updatedRoom = await updateRoom(req.params.id, req.body)
+    const updatedRoom = await updateRoom(req.params.id, req.validatedBody)
     
     // If room is being ended, emit socket event to notify all participants
-    if (req.body.isActive === false && updatedRoom.endedAt) {
+    if (req.validatedBody.isActive === false && updatedRoom.endedAt) {
       const io = req.app.get('io')
       io.to(room.code).emit('room:ended', { roomId: room._id, endedAt: updatedRoom.endedAt })
       // Force a final leaderboard recompute+broadcast so the settled board is complete — the live

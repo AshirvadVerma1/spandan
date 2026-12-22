@@ -346,18 +346,16 @@ export async function generateTypedSets(transcript, cfg) {
   const sets = cfg.sets === 1 ? 1 : 2
   const counts = {}
   for (const t of ['TF', 'MCQ', 'MSQ']) counts[t] = Math.min(100, Math.max(0, Math.floor(Number(cfg.typeCounts?.[t]) || 0)))
-  if (C.totalOf(counts) <= C.MAX_PER_SET) return generateBatch(transcript, cfg)
-
   let out = [], lastError
   // Keep going until every set has exactly the asked number (up to 6 rounds). From round 2 on the AI may use
   // general knowledge about the same topic when the spoken content has run out, so a short transcript still fills 60/60.
-  for (let round = 0; round < 6; round++) {
+  for (let round = 0; round < 4; round++) {
     const batches = C.splitMissing(out, counts, sets)
     if (!batches.length) break
     const avoid = out.slice(-40).map(q => String(q.question).slice(0, 60))
     for (let i = 0; i < batches.length; i += 4) { // 4 calls at a time, to stay inside provider rate limits
       const results = await Promise.allSettled(batches.slice(i, i + 4).map((typeCounts, j) =>
-        generateBatch(transcript, { ...cfg, typeCounts, part: `${round + 1}.${i + j + 1}`, relax: round >= 1, avoid })))
+        generateBatch(transcript, { ...cfg, typeCounts: withBuffer(typeCounts), maxPerSet: C.MAX_PER_SET + 2, part: `${round + 1}.${i + j + 1}`, relax: round >= 1, avoid })))
       for (const r of results) {
         if (r.status === 'fulfilled') out = C.topUp(out, r.value, counts, sets)
         else lastError = r.reason
@@ -365,6 +363,14 @@ export async function generateTypedSets(transcript, cfg) {
       if (!out.length && lastError) throw lastError // nothing works (no key / quota): stop early
     }
   }
+  return out
+}
+
+// Ask for up to 2 extra questions: if the AI returns a broken one, the exact number still arrives in the same call.
+function withBuffer(counts) {
+  const out = { ...counts }
+  let extra = 2
+  for (const k of ['MCQ', 'MSQ', 'TF']) if (out[k] > 0 && extra > 0) { out[k]++; extra-- }
   return out
 }
 
@@ -389,10 +395,7 @@ async function generateBatch(transcript, cfg) {
     preferred: provider,
     attempt: async (p) => {
       const text = await callProviderText(p, prompt, { maxTokens })
-      let parsed = C.parseCompact(text, counts, sets)
-      if (parsed.length && !C.isComplete(parsed, counts, sets)) {
-        try { parsed = C.topUp(parsed, C.parseCompact(await callProviderText(p, prompt, { maxTokens }), counts, sets), counts, sets) } catch (e) { console.warn(`[gen] top-up failed: ${e.message}`) }
-      }
+      const parsed = C.parseCompact(text, counts, sets) // one call only: a shortage is filled by the loop in generateTypedSets
       if (!parsed.length) { console.error(`[gen:parse-fail] ${p} (${(text || '').length} chars): ${String(text || '').slice(0, 300)}`); const e = new Error(`${p} returned no usable questions`); e.userMessage = e.message; e.kind = 'empty'; throw e }
       return parsed
     }

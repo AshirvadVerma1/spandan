@@ -42,3 +42,4 @@ export const getTranscriptionStatus = async () => {
     return { status: 'unavailable' }
   }
 }
+

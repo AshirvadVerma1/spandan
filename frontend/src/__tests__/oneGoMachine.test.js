@@ -98,9 +98,9 @@ describe('One Go state machine', () => {
     let s = initState(set, T0)
     expect(shouldAutoSubmit(set, s, set.closeAt - 5000)).toBe(false)
     s = answer(set, s, [0], T0 + 1000)
-    expect(shouldAutoSubmit(set, s, set.closeAt - 11_000)).toBe(false)
-    expect(shouldAutoSubmit(set, s, set.closeAt - 9_000)).toBe(true)
-    expect(shouldAutoSubmit(set, markSubmitting({ ...s, phase: 'final' }), set.closeAt - 9_000)).toBe(false)
+    expect(shouldAutoSubmit(set, s, set.closeAt - 1_000)).toBe(false)   // the last question keeps its full time
+    expect(shouldAutoSubmit(set, s, set.closeAt)).toBe(true)
+    expect(shouldAutoSubmit(set, markSubmitting({ ...s, phase: 'final' }), set.closeAt)).toBe(false)
   })
 
   it('a failed Final Submit goes back to FINAL with every answer kept', () => {

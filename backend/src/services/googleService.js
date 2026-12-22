@@ -1,3 +1,4 @@
+import { getJwtSecret } from '../config/secrets.js'
 import { OAuth2Client } from 'google-auth-library'
 import jwt from 'jsonwebtoken'
 import User from '../models/User.js'
@@ -10,7 +11,7 @@ const cfg = () => ({
   clientSecret: process.env.GOOGLE_OAUTH_CLIENT_SECRET || '',
   redirectUri: process.env.GOOGLE_OAUTH_REDIRECT_URI || '',
   allowedHd: (process.env.GOOGLE_ALLOWED_HD || '').trim(),
-  jwtSecret: process.env.JWT_SECRET || 'your-secret-key-change-in-production'
+  jwtSecret: getJwtSecret()
 })
 
 // Google OAuth is only usable once the client id/secret/redirect are all set. Routes check this
@@ -35,7 +36,7 @@ export const signState = (role) =>
   jwt.sign({ role, purpose: 'google_oauth' }, cfg().jwtSecret, { expiresIn: STATE_TTL })
 
 export const verifyState = (state) => {
-  const decoded = jwt.verify(state, cfg().jwtSecret) // throws on tamper/expiry
+  const decoded = jwt.verify(state, cfg().jwtSecret, { algorithms: ['HS256'] }) // throws on tamper/expiry
   if (decoded.purpose !== 'google_oauth') {
     const e = new Error('Invalid OAuth state')
     e.status = 400
@@ -170,7 +171,7 @@ export const signPendingRegistration = (profile, hintedRole) =>
   )
 
 export const verifyPendingRegistration = (token) => {
-  const decoded = jwt.verify(token, cfg().jwtSecret) // throws on tamper/expiry
+  const decoded = jwt.verify(token, cfg().jwtSecret, { algorithms: ['HS256'] }) // throws on tamper/expiry
   if (decoded.purpose !== 'google_signup_pending') {
     const e = new Error('Invalid registration session')
     e.status = 400

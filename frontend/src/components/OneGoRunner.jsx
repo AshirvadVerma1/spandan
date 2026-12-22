@@ -27,7 +27,12 @@ function Summary({ set, state }) {
   )
 }
 
-export default function OneGoRunner({ set, user, serverNow, onExit }) {
+export default function OneGoRunner({ set, user, serverNow: liveServerNow, onExit }) {
+  // The poll runs on ONE steady clock: the server time when this screen opened, then the device's own clock.
+  // A later correction of the server-clock estimate can therefore never stretch or cut a question's timer.
+  const anchorRef = useRef(null)
+  if (!anchorRef.current) anchorRef.current = { server: liveServerNow(), local: Date.now() }
+  const serverNow = useCallback(() => anchorRef.current.server + (Date.now() - anchorRef.current.local), [])
   const key = storageKey(set.setId, user._id)
   const [state, setState] = useState(() => load(key) || initState(set, serverNow()))
   const [selected, setSelected] = useState([])
@@ -51,6 +56,9 @@ export default function OneGoRunner({ set, user, serverNow, onExit }) {
     }, 250)
     return () => clearInterval(id)
   }, [set, serverNow, update])
+
+  // save the very first state too: leaving before touching anything must not reset the clock
+  useEffect(() => { save(key, stateRef.current) }, [key])
 
   useEffect(() => { setSelected([]) }, [state.phase, state.idx])
 

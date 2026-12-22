@@ -10,6 +10,7 @@ import mongoose from 'mongoose'
 import { createAdapter } from '@socket.io/redis-adapter'
 import { FailoverStore } from './middleware/rateLimitStore.js'
 import { authenticate } from './middleware/auth.js'
+import { getJwtSecret, JWT_ALGORITHMS } from './config/secrets.js'
 // isRedisReady (configured AND connected) guards the per-request Redis calls below: a disconnected
 // client queues commands, which would hang an answer submit until Redis returns.
 import { initRedis, isRedisReady } from './config/redis.js'
@@ -87,7 +88,8 @@ const io = new Server(httpServer, {
     },
     methods: ['GET', 'POST'],
     credentials: true
-  }
+  },
+  maxHttpBufferSize: 100 * 1024 // 100 KB per socket message (default 1 MB)
 })
 
 // Phase 2A — connect Redis (optional). When enabled, the socket.io adapter makes
@@ -396,7 +398,19 @@ const otpLimiter = rateLimit({
 })
 
 // Middleware
-app.use(helmet())
+app.use(helmet({
+  contentSecurityPolicy: { directives: { defaultSrc: ["'none'"], frameAncestors: ["'none'"] } },
+  referrerPolicy: { policy: 'no-referrer' }
+}))
+// #4 NoSQL injection: drop any key starting with '$' or containing '.' from body/query/params
+const stripOperators = (o, d = 0) => {
+  if (!o || typeof o !== 'object' || d > 8) return
+  for (const k of Object.keys(o)) {
+    if (k.startsWith('$') || k.includes('.')) delete o[k]
+    else stripOperators(o[k], d + 1)
+  }
+}
+app.use((req, res, next) => { stripOperators(req.body); stripOperators(req.query); stripOperators(req.params); next() })
 app.use(cors({
   origin: process.env.FRONTEND_URL || 'http://localhost:5173',
   credentials: true
@@ -404,7 +418,7 @@ app.use(cors({
 // Audio chunks are base64 WAV (about 43 KB per second): the 10 MB general limit stopped a long segment with
 // "payload too large". Transcription gets its own, larger limit (parsed first, so the general parser skips it).
 app.use('/api/transcription', express.json({ limit: process.env.TRANSCRIBE_BODY_LIMIT || '60mb' }))
-app.use(express.json({ limit: '10mb' }))
+app.use(express.json({ limit: process.env.JSON_BODY_LIMIT || '256kb' })) // was 10mb
 app.use('/api/', apiLimiter)           // general /api/ routes
 app.use('/api/auth/', authLimiter)     // auth routes
 app.use('/api/auth/register/send-otp', otpLimiter)  // stricter cap on the email-sending step
@@ -443,7 +457,7 @@ app.get('/api/health', async (req, res) => {
   if (isEnabled('answerQueue')) {
     try { queueDepth = await (await getAnswerQueue())?.depth() } catch { /* health must never fail on this */ }
   }
-  res.json({ ...buildHealth({ ...healthState(), flags: flagsForHealth(), queueDepth }), ai: { minimax: minimaxConfigured() ? 'key_found' : 'missing', gemini: geminiConfigured() ? 'key_found' : 'missing' } })
+  res.json({ ...buildHealth({ ...healthState(), flags: flagsForHealth(), queueDepth }) })
 })
 
 // Tells the UI which features are ON, so the One Go button/screens only appear when the server has it.
@@ -469,13 +483,13 @@ app.get('/api/health/ready', (req, res) => {
 // Socket.IO connection handling
 const connectedUsers = new Map() // socket.id -> userId
 
-const SOCKET_JWT_SECRET = process.env.JWT_SECRET || 'your-secret-key-change-in-production'
+const SOCKET_JWT_SECRET = getJwtSecret()
 
 // Phase 2B — resolve identity for a socket from a JWT and attach it to socket.data, so every
 // handler trusts SERVER-derived identity (userId/role) instead of client-supplied fields.
 // Throws on an invalid/expired token.
 async function authenticateSocket(socket, token) {
-  const decoded = jwt.verify(token, SOCKET_JWT_SECRET)
+  const decoded = jwt.verify(token, SOCKET_JWT_SECRET, { algorithms: JWT_ALGORITHMS })
   const User = (await import('./models/User.js')).default
   const u = await User.findById(decoded.userId).select('role termsVersion').lean()
   // Same Terms of Use gate as HTTP authenticate(): an account that has not accepted the current terms
@@ -655,7 +669,9 @@ io.on('connection', (socket) => {
 
   // Join room — identity is taken from the AUTHENTICATED socket, not the client payload
   // (so a client can't join/register as another user).
-  socket.on('room:join', async ({ roomCode }) => {
+  socket.on('room:join', async (payload) => {
+    const roomCode = typeof payload?.roomCode === 'string' ? payload.roomCode.slice(0, 16) : undefined
+    if (!roomCode) { socket.emit('room:error', { error: 'roomCode required' }); return }
     const userId = socket.data?.userId
     const role = socket.data?.role
     if (!userId) { socket.emit('room:error', { error: 'Not authenticated' }); return }
@@ -712,7 +728,8 @@ io.on('connection', (socket) => {
   })
 
   // Leave room — identity from the authenticated socket.
-  socket.on('room:leave', async ({ roomCode }) => {
+  socket.on('room:leave', async (payload) => {
+    const roomCode = typeof payload?.roomCode === 'string' ? payload.roomCode.slice(0, 16) : undefined
     const userId = socket.data?.userId
     const role = socket.data?.role
     if (!roomCode) return
@@ -828,7 +845,7 @@ app.use((err, req, res, next) => {
   console.error('Error:', err)
   res.status(500).json({ 
     error: 'Internal server error',
-    message: process.env.NODE_ENV !== 'production' ? err.message : 'Something went wrong'
+    message: 'Something went wrong' // never leak err.message to clients (details stay in server logs)
   })
 })
 
@@ -855,7 +872,8 @@ const connectDB = async () => {
     console.log('MongoDB connected successfully')
   } catch (error) {
     console.error('MongoDB connection error:', error.message)
-    console.log('Server will continue without database connection')
+    console.error('Database unavailable - exiting so the supervisor restarts us (fail-fast)')
+    process.exit(1)
   }
 }
 
@@ -865,7 +883,7 @@ const PORT = process.env.PORT || 3001
 const startServer = async () => {
   await connectDB()
   
-  httpServer.listen(PORT, () => {
+  httpServer.listen(PORT, process.env.BIND_HOST || '127.0.0.1', () => { // bind loopback; nginx proxies
     console.log(`Spandan backend v0.5 running on port ${PORT}`)
     console.log(`Environment: ${process.env.NODE_ENV || 'development'}`)
   })

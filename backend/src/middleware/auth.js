@@ -2,8 +2,9 @@ import jwt from 'jsonwebtoken'
 import User from '../models/User.js'
 import { hasAcceptedCurrentTerms } from '../config/terms.js'
 
-const JWT_SECRET = process.env.JWT_SECRET || 'your-secret-key-change-in-production'
-const JWT_EXPIRY = process.env.JWT_EXPIRY || '30d'
+import { getJwtSecret, JWT_ALGORITHMS } from '../config/secrets.js'
+const JWT_SECRET = getJwtSecret() // fail-closed: no hardcoded fallback
+const JWT_EXPIRY = process.env.JWT_EXPIRY || '7d' // was 30d
 
 // Short-TTL in-memory cache of authenticated users. Every protected request used to
 // issue a User.findById; during a live session students poll constantly, so that was
@@ -38,7 +39,7 @@ const makeAuthenticate = ({ requireTerms }) => async (req, res, next) => {
 
     const token = authHeader.split(' ')[1]
 
-    const decoded = jwt.verify(token, JWT_SECRET)
+    const decoded = jwt.verify(token, JWT_SECRET, { algorithms: JWT_ALGORITHMS })
 
     const loadFresh = async () => {
       const fresh = await User.findById(decoded.userId).select('-password')

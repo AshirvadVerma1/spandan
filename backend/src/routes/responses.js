@@ -300,6 +300,15 @@ router.get('/', async (req, res) => {
       Response.countDocuments(filter)
     ])
 
+    if (!isTeacher) {
+      // students must never receive the answer key via populate('questionId')
+      for (const r of responses) {
+        if (r.questionId && typeof r.questionId === 'object') {
+          delete r.questionId.explanation
+          if (Array.isArray(r.questionId.options)) r.questionId.options = r.questionId.options.map(({ isCorrect, ...o }) => o)
+        }
+      }
+    }
     res.json({
       success: true,
       responses,
@@ -855,7 +864,8 @@ router.get('/room/:roomId/export', async (req, res) => {
 
     const esc = (v) => {
       const s = v == null ? '' : String(v)
-      return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s
+      const safe = /^[=+\-@\t\r]/.test(s) ? "'" + s : s // neutralise Excel/Sheets formulas (CSV injection)
+      return /[",\n\r]/.test(safe) ? '"' + safe.replace(/"/g, '""') + '"' : safe
     }
     const row = (arr) => arr.map(esc).join(',') + '\n'
 

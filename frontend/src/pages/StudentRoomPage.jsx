@@ -54,7 +54,7 @@ function StudentRoomPage() {
   // One Go (flagged by the server). With ONE_GO off these are inert (no requests) and the page is as before.
   const features = useFeatures(room?._id)
   const oneGo = useOneGo({ roomId: room?._id, socket, enabled: !!features.oneGo })
-  const activeSet = oneGo.set && oneGo.set.phase !== 'closed' ? oneGo.set : null
+  const activeSet = oneGo.set && oneGo.set.phase !== 'closed' && !oneGo.set.skip ? oneGo.set : null
 
   // A set is "completed" once this student pressed Final Submit (remembered on this device) or the
   // server already holds all of their answers. The runner stays on screen until it has shown

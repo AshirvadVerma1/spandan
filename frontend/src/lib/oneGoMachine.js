@@ -19,7 +19,11 @@ export function initState(set, nowServerMs) {
   const base = { setId: set.setId, order, idx: 0, deadline: null, answers: {}, missed: [], retried: false }
   if (!order.length) return { ...base, phase: 'submitted' } // the server already has everything from this student
   if (nowServerMs < (set.startAt || 0)) return { ...base, phase: 'lobby' }
-  return { ...base, phase: 'main', deadline: nowServerMs + set.perQuestionSec * 1000 }
+  // the poll clock of this student started when they FIRST opened it (the server remembers that), so a
+  // new tab, a reopened page or cleared storage never gives a fresh 30 s or sends them back to Q1
+  const from = Math.max(set.startAt || 0, set.joinedAt && set.joinedAt < nowServerMs ? set.joinedAt : nowServerMs)
+  const st = { ...base, phase: 'main', deadline: Math.min(set.closeAt || Infinity, from + set.perQuestionSec * 1000) }
+  return from < nowServerMs ? tick(set, st, nowServerMs) : st
 }
 
 const per = (set) => set.perQuestionSec * 1000
@@ -50,6 +54,9 @@ export function tick(set, state, nowServerMs) {
       continue
     }
     if (!isRound(s)) return s
+    // One question never shows more than its own time: whatever put the deadline further away (a stale saved
+    // state, a clock correction) is cut back to "now + the question's time".
+    if (s.deadline != null && s.deadline > nowServerMs + per(set) + 1500) s = { ...s, deadline: nowServerMs + per(set) }
     if (nowServerMs >= set.closeAt) return { ...s, phase: 'final', deadline: null, missed: s.order.filter(id => !s.answers[id]) }
     if (s.deadline != null && nowServerMs >= s.deadline) { s = next(set, s, s.deadline); continue }
     return s
@@ -107,6 +114,6 @@ export function summary(set, state) {
 export const finalAnswers = (state) => Object.entries(state.answers).map(([questionId, a]) => ({ questionId, selectedOptions: a.selectedOptions, elapsedMs: a.elapsedMs }))
 
 // Safety net: the set closes soon and the student has not submitted yet -> send what they have.
-export const SUBMIT_BEFORE_CLOSE_MS = 10000
+export const SUBMIT_BEFORE_CLOSE_MS = 0 // the poll is exactly questions x seconds long: no time is taken off the last question
 export const shouldAutoSubmit = (set, state, nowServerMs) =>
   state.phase !== 'submitting' && state.phase !== 'submitted' && Object.keys(state.answers).length > 0 && nowServerMs >= set.closeAt - SUBMIT_BEFORE_CLOSE_MS

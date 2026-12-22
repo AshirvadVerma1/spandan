@@ -1,3 +1,4 @@
+import { getJwtSecret } from '../config/secrets.js'
 // One Go — the teacher sends a SET of 2..10 approved questions at once. Each student works through
 // them at their own pace on their own device; questions they miss come back in a Retry Round; then ONE
 // "Final Submit" sends all answers to the server in a single request (so a whole class does not hit
@@ -33,7 +34,9 @@ const k = {
   byId: (id) => `onego:byid:${id}`,
   closed: (id) => `onego:${id}:closed`,
   reached: (id, phase) => `onego:${id}:n:${phase}`,
-  student: (id, sid) => `onego:${id}:p:${sid}`
+  student: (id, sid) => `onego:${id}:p:${sid}`,
+  seen: (id, sid) => `onego:${id}:s:${sid}`,
+  late: (id) => `onego:${id}:n:late`
 }
 
 // What the teacher can follow live. Students report each phase ONCE (about 5 tiny requests per student
@@ -194,13 +197,30 @@ export function createOneGoService({ client, secret, config = oneGoConfig(), now
     }
     return { ok: true, changed: true }
   }
+  // First time this student's device asks for the set. A student who first appears after the poll started
+  // is counted as "joined after start"; one who arrives after 60% of the poll's own time (questions x seconds)
+  // gets no poll at all and stays in the live session. The answer never changes for that student.
+  async function noteSeen(meta, studentId) {
+    const key = k.seen(meta.setId, studentId)
+    const prev = await client.get(key)
+    if (prev) { const [kind, at] = String(prev).split(':'); return { skip: kind === 'skip', joinedAt: Number(at) || null } }
+    const t = now(), pollMs = meta.questionIds.length * meta.perQuestionSec * 1000
+    const skip = t >= meta.startAt + 0.6 * pollMs
+    await client.set(key, `${skip ? 'skip' : 'in'}:${t}`, { EX: ttlSec(meta.windowSec) })
+    if (t > meta.startAt + 5000) {
+      const nk = k.late(meta.setId)
+      if ((await client.incrBy(nk, 1)) === 1) await client.expire(nk, ttlSec(meta.windowSec))
+    }
+    return { skip, joinedAt: t }
+  }
+  const getLate = async (meta) => Number(await client.get(k.late(meta.setId))) || 0
   async function getProgress(meta) {
     const out = {}
     await Promise.all(PHASES.map(async ph => { out[ph] = Number(await client.get(k.reached(meta.setId, ph))) || 0 }))
     return out
   }
 
-  return { release, getByRoom, getById, end, claimClose, nominalTimes, reportProgress, getProgress, isRoomBusy, config,
+  return { release, getByRoom, getById, end, claimClose, nominalTimes, reportProgress, getProgress, noteSeen, getLate, isRoomBusy, config,
     sign: (studentId, meta) => signToken(secret, studentId, meta.setId, meta.tokenExp),
     verify: (studentId, token, meta) => verifyToken(secret, token, studentId, meta),
     validate: (args) => validateSubmit({ ...args, secret, cfg: config }) }
@@ -225,7 +245,7 @@ export async function getOneGoService() {
   const kind = isRedisReady() ? 'redis' : (process.env.REDIS_URL ? 'none' : 'memory')
   if (kind === 'none') return null // Redis configured but down: other instances could not see the set
   if (singleton && singletonKind === kind) return singleton
-  const secret = process.env.ONE_GO_TOKEN_SECRET || ('one-go:' + (process.env.JWT_SECRET || 'your-secret-key-change-in-production'))
+  const secret = process.env.ONE_GO_TOKEN_SECRET || ('one-go:' + getJwtSecret())
   if (kind === 'memory') console.warn('[one-go] no Redis: sets are kept in this process memory (single-instance mode)')
   singleton = createOneGoService({ client: kind === 'redis' ? getRedisClient() : memoryClient(), secret })
   singletonKind = kind

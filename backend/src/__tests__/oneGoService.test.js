@@ -212,3 +212,19 @@ describe('in-memory client (no Redis)', () => {
     expect(await svc.getByRoom('room1')).toBeNull()
   })
 })
+
+describe('students who arrive late', () => {
+  it('counts a student after the start, and hides the poll after 60% of its time', async () => {
+    let t = 1_000_000
+    const svc = createOneGoService({ client: memoryClient(() => t), secret: 's', now: () => t })
+    const { meta } = await svc.release({ roomId: 'r', teacherId: 't', questions: [{ _id: 'a' }, { _id: 'b' }], perQuestionSec: 30, windowSec: 70, leadSec: 0 })
+    expect((await svc.noteSeen(meta, 'early')).skip).toBe(false)           // at the start: not late
+    t += 20_000
+    expect((await svc.noteSeen(meta, 'mid')).skip).toBe(false)             // 20 s of 60 s: poll shown, counted late
+    t += 20_000
+    expect((await svc.noteSeen(meta, 'late')).skip).toBe(true)             // 40 s of 60 s: past 60%, no poll
+    expect((await svc.noteSeen(meta, 'late')).skip).toBe(true)             // the answer stays the same
+    expect((await svc.noteSeen(meta, 'mid')).joinedAt).toBe(1_020_000) // the first-open time is remembered
+    expect(await svc.getLate(meta)).toBe(2)
+  })
+})

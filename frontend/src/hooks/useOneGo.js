@@ -19,7 +19,9 @@ export default function useOneGo({ roomId, socket, enabled }) {
     try {
       const r = await fetchCurrentSet(roomId, etagRef.current)
       if (r.disabled) return
-      if (r.sample) { bestRef.current = betterSample(bestRef.current, r.sample); offsetRef.current = bestRef.current.offset }
+      // A 304 carries no fresh body, so its time can be stale; never let it move the clock by seconds.
+      const cur = bestRef.current
+      if (r.sample && (!cur || !r.notModified || Math.abs(r.sample.offset - cur.offset) < 2000)) { bestRef.current = betterSample(cur, r.sample); offsetRef.current = bestRef.current.offset }
       if (!r.notModified) { etagRef.current = r.etag || null; setSet(r.set) }
       setReady(true)
     } catch { /* offline: keep what we already have */ }

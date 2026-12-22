@@ -7,7 +7,8 @@
 
 const LETTERS = 'ABCDEFGHIJ'
 const csvCell = (v) => {
-  const s = v === null || v === undefined ? '' : String(v)
+  const raw = v === null || v === undefined ? '' : String(v)
+  const s = /^[=+\-@\t\r]/.test(raw) ? "'" + raw : raw // neutralise spreadsheet formulas (CSV injection)
   return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s
 }
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))

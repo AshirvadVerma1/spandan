@@ -2,17 +2,21 @@
 //   POST /api/one-go              teacher  send a set of questions
 //   POST /api/one-go/:id/end      teacher  close it now
 //   GET  /api/one-go/current      student/teacher  the room's set (ETag, server time, my stored answers)
-//   POST /api/one-go/generate     teacher  generate questions with Gemini (or another enabled provider) and save them
+//   POST /api/one-go/generate     teacher  start generating questions (any enabled AI provider); answers at once with a jobId
+//   GET  /api/one-go/generate/:jobId teacher  poll that job: running / done (questions, already saved) / failed
 //   GET  /api/one-go/:id/status   teacher  live monitor: who joined / started / retry / submitted + per-question results
 //   POST /api/one-go/:id/progress student  report reaching a phase (about 5 tiny calls per student in total)
 //   POST /api/responses/batch     student  Final Submit: all answers in ONE request
 import express from 'express'
+import crypto from 'crypto'
+import mongoose from 'mongoose'
 import { authenticate, authorize } from '../middleware/auth.js'
 import { isEnabled } from '../config/featureFlags.js'
-import { getOneGoService, phaseOf, etagOf, validateRelease } from '../services/oneGoService.js'
+import { getOneGoService, phaseOf, etagOf, validateRelease, isOpen } from '../services/oneGoService.js'
 import { getAnswerQueue } from '../services/answerQueue.js'
 import { scoreAnswer } from '../services/scoring.js'
 import { checkRoomOwnership } from '../utils/roomOwnership.js'
+import { isRedisReady, getRedisClient } from '../config/redis.js'
 
 const notFound = (res) => res.status(404).json({ error: 'Endpoint not found' })
 const flagGate = (req, res, next) => (isEnabled('oneGo') ? next() : notFound(res))
@@ -22,7 +26,7 @@ async function loadQuestions(Question, ids) {
   const t = Date.now(), out = new Map(), miss = []
   for (const id of ids) { const h = questionCache.get(String(id)); if (h && h.exp > t) out.set(String(id), h.q); else miss.push(id) }
   if (miss.length) {
-    const docs = await Question.find({ _id: { $in: miss } }).lean()
+    const docs = await Question.find({ _id: mongoose.trusted({ $in: miss }) }).lean()
     if (questionCache.size > 5000) questionCache.clear()
     for (const q of docs) { questionCache.set(String(q._id), { q, exp: t + 30000 }); out.set(String(q._id), q) }
   }
@@ -72,7 +76,7 @@ router.post('/', authorize('teacher'), async (req, res) => {
     const own = checkRoomOwnership(room, req.user._id)
     if (!own.ok) return res.status(own.status).json({ error: own.error })
     if (room.endedAt) return res.status(409).json({ error: 'room_ended' })
-    const docs = await Question.find({ _id: { $in: questionIds }, roomId, status: 'approved' }).lean()
+    const docs = await Question.find({ _id: mongoose.trusted({ $in: questionIds }), roomId, status: 'approved' }).lean()
     const byId = new Map(docs.map(q => [String(q._id), q]))
     const ordered = questionIds.map(id => byId.get(String(id)))
     if (ordered.some(q => !q)) return res.status(400).json({ error: 'every question must be an approved question of this room' })
@@ -103,6 +107,59 @@ router.post('/:id/end', authorize('teacher'), async (req, res) => {
 // reused later. Generation happens BEFORE sending, so sending itself is instant for everyone.
 const generating = new Set()
 
+// Generation runs in the BACKGROUND. POST /generate answers at once with a jobId (no long-lived request that a
+// proxy, a phone network or the 30 s API cap can cut -> that was the "Failed to fetch"); the wizard then asks
+// GET /generate/:jobId every second or two. Job state lives in Redis when it is ready (works with 2 instances),
+// otherwise in process memory. Questions are saved to MongoDB either way, so nothing is lost.
+const GEN_JOB_TTL_SEC = 900
+const genJobs = new Map() // jobId -> { job, exp }
+const genKey = (id) => `onego:gen:${id}`
+async function putGenJob(job) {
+  const rc = isRedisReady() ? getRedisClient() : null
+  if (rc) { try { await rc.set(genKey(job.id), JSON.stringify(job), { EX: GEN_JOB_TTL_SEC }); return } catch { /* fall back to memory */ } }
+  if (genJobs.size > 500) { const t = Date.now(); for (const [k, v] of genJobs) if (v.exp < t) genJobs.delete(k) }
+  genJobs.set(job.id, { job, exp: Date.now() + GEN_JOB_TTL_SEC * 1000 })
+}
+async function getGenJob(id) {
+  const rc = isRedisReady() ? getRedisClient() : null
+  if (rc) { try { const raw = await rc.get(genKey(id)); if (raw) return JSON.parse(raw) } catch { /* try memory */ } }
+  const h = genJobs.get(id)
+  return h && h.exp > Date.now() ? h.job : null
+}
+
+async function runGeneration(job, { roomId, sourceText, numQuestions, difficulty, preferred, userId, typeCounts, timeToAnswer = 30, points = 100 }) {
+  const Question = (await import('../models/Question.js')).default
+  try {
+    const t0 = Date.now()
+    // MiniMax first (the app's default), then Gemini, OpenAI, Anthropic: whichever has a key and works.
+    const { generateQuizAny } = await import('../services/aiProviders.js')
+    let out
+    if (typeCounts) { // Room Settings decide how many of each type
+      const { generateTypedSets } = await import('../services/questionService.js')
+      const qs = await generateTypedSets(sourceText, { difficulty, provider: preferred, typeCounts, sets: 1 })
+      out = { questions: qs, provider: preferred || 'minimax', model: '', tried: [] }
+    } else out = await generateQuizAny({ sourceText, numQuestions, difficulty, preferred })
+    const generated = out.questions
+    if (!generated.length) throw Object.assign(new Error('The AI returned no usable questions. Try a clearer topic or more text.'), { status: 502 })
+    const saved = []
+    for (const g of generated) {
+      const doc = new Question({
+        roomId, type: g.type, question: String(g.question).replace(/<[^>]*>/g, ''), explanation: String(g.explanation || '').replace(/<[^>]*>/g, ''),
+        options: (g.options || []).map(o => ({ text: String(o.text).replace(/<[^>]*>/g, ''), isCorrect: !!o.isCorrect })),
+        status: 'approved', segmentIndex: 0, timeToAnswer, points, createdBy: userId
+      })
+      await doc.save()
+      saved.push(doc)
+    }
+    await putGenJob({ ...job, status: 'done', provider: out.provider, model: out.model, tried: out.tried, ms: Date.now() - t0, questions: saved })
+  } catch (e) {
+    console.error('[one-go] generate failed:', e?.message)
+    let status = 502
+    try { status = (await import('../services/aiProviders.js')).httpStatusFor(e) } catch { /* keep 502 */ }
+    await putGenJob({ ...job, status: 'failed', httpStatus: status, error: e?.userMessage || e?.message || 'Failed to generate questions' })
+  } finally { generating.delete(String(roomId)) }
+}
+
 router.post('/generate', authorize('teacher'), async (req, res) => {
   const roomId = req.body?.roomId
   try {
@@ -111,11 +168,13 @@ router.post('/generate', authorize('teacher'), async (req, res) => {
     if (!roomId) return res.status(400).json({ error: 'roomId required' })
     if (typeof sourceText !== 'string' || sourceText.trim().length < 10) return res.status(400).json({ error: 'Write a topic or paste some text (at least 10 characters).' })
     if (sourceText.length > 20000) return res.status(400).json({ error: 'Text is too long (max 20,000 characters).' })
-    if (!Number.isInteger(numQuestions) || numQuestions < 2 || numQuestions > 10) return res.status(400).json({ error: 'numQuestions must be a whole number from 2 to 10' })
+    const tc = req.body?.typeCounts
+    const tcTotal = tc ? ['MCQ', 'TF', 'MSQ'].reduce((a, k) => a + (Math.floor(Number(tc[k])) || 0), 0) : 0
+    if (tc && (tcTotal < 1 || tcTotal > 10)) return res.status(400).json({ error: 'typeCounts must add up to 1 to 10 questions' })
+    if (!tc && (!Number.isInteger(numQuestions) || numQuestions < 2 || numQuestions > 10)) return res.status(400).json({ error: 'numQuestions must be a whole number from 2 to 10' })
     if (!['easy', 'medium', 'hard'].includes(difficulty)) return res.status(400).json({ error: 'difficulty must be easy, medium or hard' })
 
     const Room = (await import('../models/Room.js')).default
-    const Question = (await import('../models/Question.js')).default
     const room = await Room.findById(roomId)
     const own = checkRoomOwnership(room, req.user._id)
     if (!own.ok) return res.status(own.status).json({ error: own.error })
@@ -125,30 +184,26 @@ router.post('/generate', authorize('teacher'), async (req, res) => {
 
     if (generating.has(String(roomId))) return res.status(409).json({ error: 'A generation is already running for this room.' })
     generating.add(String(roomId))
-    try {
-      const t0 = Date.now()
-      // MiniMax first (the app's default), then Gemini, OpenAI, Anthropic: whichever has a key and works.
-      const { generateQuizAny } = await import('../services/aiProviders.js')
-      const out = await generateQuizAny({ sourceText, numQuestions, difficulty, preferred })
-      const generated = out.questions, model = out.model, provider = out.provider, tried = out.tried
-      if (!generated.length) return res.status(502).json({ error: 'The AI returned no usable questions. Try a clearer topic or more text.' })
-      const saved = []
-      for (const g of generated) {
-        const doc = new Question({
-          roomId, type: g.type, question: String(g.question).replace(/<[^>]*>/g, ''), explanation: String(g.explanation || '').replace(/<[^>]*>/g, ''),
-          options: (g.options || []).map(o => ({ text: String(o.text).replace(/<[^>]*>/g, ''), isCorrect: !!o.isCorrect })),
-          status: 'approved', segmentIndex: 0, timeToAnswer: 30, points: 100, createdBy: req.user._id
-        })
-        await doc.save()
-        saved.push(doc)
-      }
-      res.json({ success: true, provider, model, tried, ms: Date.now() - t0, questions: saved })
-    } finally { generating.delete(String(roomId)) }
+    const job = { id: crypto.randomBytes(12).toString('hex'), roomId: String(roomId), teacherId: String(req.user._id), status: 'running', startedAt: Date.now() }
+    try { await putGenJob(job) } catch (e) { generating.delete(String(roomId)); throw e }
+    // do NOT await: the answer below goes out right now, the work continues in the background
+    runGeneration(job, { roomId, sourceText, numQuestions, difficulty, preferred, userId: req.user._id, typeCounts: tc ? { MCQ: Math.floor(Number(tc.MCQ)) || 0, TF: Math.floor(Number(tc.TF)) || 0, MSQ: Math.floor(Number(tc.MSQ)) || 0 } : undefined, timeToAnswer: Math.min(300, Math.max(5, Number(req.body?.timeToAnswer) || 30)), points: Math.min(500, Math.max(1, Number(req.body?.points) || 100)) }).catch(e => console.error('[one-go] generate crashed:', e?.message))
+    res.status(202).json({ success: true, async: true, jobId: job.id })
   } catch (e) {
-    console.error('[one-go] generate failed:', e?.message)
-    const { httpStatusFor } = await import('../services/aiProviders.js')
-    res.status(httpStatusFor(e)).json({ error: e?.userMessage || e?.message || 'Failed to generate questions' })
+    console.error('[one-go] generate start failed:', e?.message)
+    if (!res.headersSent) res.status(500).json({ error: 'Could not start the question generation. Please try again.' })
   }
+})
+
+// The wizard polls this: { status: 'running' } | { status:'done', provider, model, tried, ms, questions } | { status:'failed', error }
+router.get('/generate/:jobId', authorize('teacher'), async (req, res) => {
+  try {
+    const job = await getGenJob(String(req.params.jobId))
+    if (!job || job.teacherId !== String(req.user._id)) return res.status(404).json({ error: 'generation_not_found' })
+    if (job.status === 'running') return res.json({ status: 'running', elapsedMs: Date.now() - job.startedAt })
+    if (job.status === 'failed') return res.json({ status: 'failed', httpStatus: job.httpStatus, error: job.error })
+    res.json({ status: 'done', success: true, provider: job.provider, model: job.model, tried: job.tried || [], ms: job.ms, questions: job.questions })
+  } catch (e) { console.error('[one-go] generate status failed:', e?.message); res.status(500).json({ error: 'Could not read the generation status' }) }
 })
 
 // Teacher wizard calls this when it opens: "Gemini ready (model)" or exactly what is wrong.
@@ -199,7 +254,7 @@ router.get('/:id/status', authorize('teacher'), async (req, res) => {
     res.json({
       serverTime: now,
       set: { setId: meta.setId, questionCount: meta.questionIds.length, perQuestionSec: meta.perQuestionSec, startAt: meta.startAt, closeAt: meta.closeAt, closedAt: meta.closedAt, phase: phaseOf(meta, now, svc.config) },
-      students: c.students, reached, perQuestion: c.perQuestion,
+      students: c.students, reached, joinedAfterStart: await svc.getLate(meta), perQuestion: c.perQuestion,
       totalResponses: c.perQuestion.reduce((a, q) => a + q.answered, 0)
     })
   } catch (e) { console.error('[one-go] status failed:', e); res.status(500).json({ error: 'Failed to load status' }) }
@@ -220,7 +275,7 @@ router.post('/:id/progress', authorize('student'), async (req, res) => {
 
 async function storedIds(studentId, meta) {
   const Response = (await import('../models/Response.js')).default
-  const rows = await Response.find({ roomId: meta.roomId, studentId, questionId: { $in: meta.questionIds } }).select('questionId').lean()
+  const rows = await Response.find({ roomId: meta.roomId, studentId, questionId: mongoose.trusted({ $in: meta.questionIds }) }).select('questionId').lean()
   return rows.map(r => String(r.questionId))
 }
 
@@ -257,17 +312,20 @@ router.get('/current', async (req, res) => {
     else if (!(await cachedMember(RoomMember, roomId, req.user._id))) return res.status(403).json({ error: 'You have not joined this room' })
     const found = await svc.getByRoom(roomId)
     const serverTime = Date.now()
-    res.set('Cache-Control', 'no-cache')
+    res.set('Cache-Control', 'no-store') // the body carries the server's time: it must never be replayed from a cache
     res.set('X-Server-Time', String(serverTime))
     res.set('Access-Control-Expose-Headers', 'X-Server-Time, ETag')
     if (!found) return res.json({ serverTime, set: null })
     const meta = await closeIfDue(req.app, svc, found.meta)
+    const seen = req.user.role === 'student' && isOpen(meta, serverTime) ? await svc.noteSeen(meta, String(req.user._id)) : { skip: false, joinedAt: null }
+    const skip = seen.skip
     const mine = req.user.role === 'student' ? await storedIds(req.user._id, meta) : []
     // ETag covers the set AND this student's stored answers, so a 304 never hides a change
-    const etag = etagOf(meta).slice(0, -1) + `-${mine.length}"`
+    const etag = etagOf(meta).slice(0, -1) + `-${mine.length}${skip ? 's' : ''}"`
     res.set('ETag', etag)
     if (req.headers['if-none-match'] === etag) return res.status(304).end()
-    res.json({ serverTime, set: { ...meta, phase: phaseOf(meta, serverTime, svc.config), questions: found.payload.questions, answeredQuestionIds: mine,
+    if (skip) return res.json({ serverTime, set: { setId: meta.setId, phase: phaseOf(meta, serverTime, svc.config), skip: true } }) // too late: no poll, the student stays in the live session
+    res.json({ serverTime, set: { ...meta, joinedAt: seen.joinedAt, phase: phaseOf(meta, serverTime, svc.config), questions: found.payload.questions, answeredQuestionIds: mine,
       ...(req.user.role === 'student' ? { token: svc.sign(String(req.user._id), meta) } : {}) } })
   } catch (e) { console.error('[one-go] current failed:', e); res.status(500).json({ error: 'Failed to load the set' }) }
 })

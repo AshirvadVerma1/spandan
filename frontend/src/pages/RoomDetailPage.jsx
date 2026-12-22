@@ -7,7 +7,7 @@ import useThemeStore from '../stores/themeStore'
 import Sidebar from '../components/Sidebar'
 import { PageHeader } from '../components/AppUI'
 import QuestionApprovalPopup from '../components/QuestionApprovalPopup'
-import QuestionSetChooser from '../components/QuestionSetChooser'
+import PollOverview from '../components/PollOverview'
 import { countsFromSettings } from '../lib/typeCounts'
 import { releaseOneGo, endOneGo, fetchCurrentSet } from '../lib/oneGoApi'
 import { createLiveTranscriber } from '../lib/liveTranscriber.js'
@@ -399,8 +399,7 @@ function RoomDetailPage() {
 
   // Shows what was generated: Type A / Type B chooser when it came as two sets, else the usual review popup.
   const presentGenerated = (qs) => {
-    const A = qs.filter(q => q.setLabel === 'A'), B = qs.filter(q => q.setLabel === 'B')
-    if (A.length || B.length) { savedSetsRef.current = {}; setChoiceError(''); setChoiceSets({ A, B }) } else { setPendingQuestions(qs); setShowQuestionPopup(true) }
+    if (qs.length) { savedSetsRef.current = {}; setChoiceError(''); setChoiceSets({ A: qs }) } else { setPendingQuestions(qs); setShowQuestionPopup(true) }
   }
 
   const generateQuestionsFromText = async (text, segmentIndex) => {
@@ -413,7 +412,7 @@ function RoomDetailPage() {
       // job internally and returns the same { success, questions } shape either way.
       const data = await requestQuestionGeneration(text, {
         typeCounts: countsFromSettings(settings), // per set, from Room Settings
-        sets: 2,                           // Type A and Type B, made in ONE call (fewer tokens)
+        sets: 1,                           // one poll
         difficulty: settings.difficulty,
         provider: settings.questionProvider || 'minimax',
         questionTypeMix: settings.questionTypeMix || { MCQ: 0, TF: 100, MSQ: 0 }
@@ -1071,7 +1070,7 @@ function RoomDetailPage() {
   // Send a whole set at once (One Go). Timer per question = Time to Answer from Room Settings.
   const releaseSet = async (questions) => {
     const per = Math.min(300, Math.max(5, Number(roomSettings.timeToAnswer) || 30))
-    const payload = { roomId: room._id, questionIds: questions.map(q => q._id), perQuestionSec: per, windowSec: per * questions.length + 10, /* no retry round: 10s slack only */ leadSec: 0 }
+    const payload = { roomId: room._id, questionIds: questions.map(q => q._id), perQuestionSec: per, windowSec: per * questions.length, /* the whole poll lasts exactly questions x seconds per question */ leadSec: 0 }
     try {
       await releaseOneGo(payload)
     } catch (e) {
@@ -1083,7 +1082,7 @@ function RoomDetailPage() {
       if (open) await endOneGo(open.setId)
       await releaseOneGo(payload)
     }
-    return per * questions.length
+    return payload.windowSec
   }
 
   // One tap on Type A / Type B: launch it to students, then start the next segment.
@@ -2042,12 +2041,12 @@ function RoomDetailPage() {
       )}
 
       {choiceSets && (
-        <QuestionSetChooser sets={choiceSets} busy={choiceBusy} error={choiceError}
-          onLaunch={launchSet} seconds={Number(roomSettings.timeToAnswer) || 30} onClose={endReviewAndResume} />
+        <PollOverview questions={choiceSets.A} busy={choiceBusy} error={choiceError}
+          onLaunch={() => launchSet('A')} seconds={Number(roomSettings.timeToAnswer) || 30} onClose={endReviewAndResume} />
       )}
 
       {showOneGo && (
-        <OneGoDialog roomId={room._id}
+        <OneGoDialog roomId={room._id} settings={roomSettings}
           onClose={() => setShowOneGo(false)}
           onSent={() => teacherOneGo.refresh()} />
       )}

@@ -78,7 +78,7 @@ async function sendEmail(mailOptions) {
 
 // Send reset password email
 export const sendResetPasswordEmail = async (email, token) => {
-  const resetUrl = `${config.frontendUrl}/reset-password?token=${token}`
+  const resetUrl = `${config.frontendUrl}/reset-password?token=${encodeURIComponent(token)}`
 
   const mailOptions = {
     from: `"Spandan Quiz" <${config.smtpEmail}>`,
@@ -126,6 +126,8 @@ export const sendResetPasswordEmail = async (email, token) => {
 
 // Send welcome email
 // Send a 6-digit registration verification code (email-OTP signup)
+const escHtml = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
+
 export const sendRegistrationOtp = async (email, name, otp) => {
   const mailOptions = {
     from: `"Spandan Quiz" <${config.smtpEmail}>`,
@@ -139,7 +141,7 @@ export const sendRegistrationOtp = async (email, name, otp) => {
         <div style="background: white; padding: 30px; border-radius: 0 0 12px 12px; border: 1px solid #e5e7eb;">
           <h2 style="color: #1f2937; margin-top: 0;">Verify your email</h2>
           <p style="color: #6b7280; font-size: 16px; line-height: 1.6;">
-            ${name ? `Hi ${name}, ` : ''}use the code below to finish creating your Spandan account.
+            ${name ? `Hi ${escHtml(name)}, ` : ''}use the code below to finish creating your Spandan account.
           </p>
           <div style="text-align: center; margin: 30px 0;">
             <div style="display: inline-block; background: #f1f5ff; color: #1e40af; letter-spacing: 10px; font-size: 34px; font-weight: 700; padding: 16px 28px; border-radius: 10px; border: 1px solid #dbe4ff;">
@@ -183,12 +185,12 @@ export const sendWelcomeEmail = async (email, name, role) => {
           <h1 style="color: white; margin: 0; font-size: 28px;">Welcome to Spandan!</h1>
         </div>
         <div style="background: white; padding: 30px; border-radius: 0 0 12px 12px; border: 1px solid #e5e7eb;">
-          <h2 style="color: #1f2937; margin-top: 0;">Hi ${name},</h2>
+          <h2 style="color: #1f2937; margin-top: 0;">Hi ${escHtml(name)},</h2>
           <p style="color: #6b7280; font-size: 16px; line-height: 1.6;">
             Your account has been successfully created. Here are your account details:
           </p>
           <div style="background: #f3f4f6; padding: 20px; border-radius: 8px; margin: 20px 0;">
-            <p style="margin: 0; color: #374151;"><strong>Name:</strong> ${name}</p>
+            <p style="margin: 0; color: #374151;"><strong>Name:</strong> ${escHtml(name)}</p>
             <p style="margin: 10px 0 0; color: #374151;"><strong>Email:</strong> ${email}</p>
             <p style="margin: 10px 0 0; color: #374151;"><strong>Role:</strong> ${roleDisplay}</p>
           </div>

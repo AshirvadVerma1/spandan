@@ -1,6 +1,7 @@
 import crypto from 'crypto'
 import PasswordResetToken from '../models/PasswordResetToken.js'
 
+const sha256 = (v) => crypto.createHash('sha256').update(String(v)).digest('hex')
 const TOKEN_EXPIRY_MS = 3600000 // 1 hour
 
 export const generateResetToken = async (email) => {
@@ -11,7 +12,7 @@ export const generateResetToken = async (email) => {
   
   const resetToken = new PasswordResetToken({
     email: email.toLowerCase(),
-    token,
+    token: sha256(token), // only the hash is stored (#27)
     expires
   })
   
@@ -24,7 +25,8 @@ export const generateResetToken = async (email) => {
 }
 
 export const verifyResetToken = async (token) => {
-  const resetToken = await PasswordResetToken.findOne({ token })
+  if (typeof token !== 'string' || !/^[a-f0-9]{64}$/i.test(token)) return { valid: false, message: 'Invalid or expired token' } // #1: reject objects/operators
+  const resetToken = await PasswordResetToken.findOne({ token: sha256(token) })
   
   if (!resetToken) {
     return { valid: false, message: 'Invalid or expired token' }
@@ -51,7 +53,10 @@ export const resetPassword = async (token, newPassword) => {
   
   const User = (await import('../models/User.js')).default
   
-  const user = await User.findOne({ email })
+  // Atomically consume the token (single use, race-free) before touching the password
+  const consumed = await PasswordResetToken.findOneAndUpdate({ token: sha256(token), used: false }, { used: true })
+  if (!consumed) throw new Error('Invalid or expired token')
+  const user = await User.findOne({ email: String(email) })
   
   if (!user) {
     throw new Error('User not found')
@@ -60,8 +65,6 @@ export const resetPassword = async (token, newPassword) => {
   user.password = newPassword
   await user.save()
   
-  // Mark token as used
-  await PasswordResetToken.findOneAndUpdate({ token }, { used: true })
   
   return true
 }

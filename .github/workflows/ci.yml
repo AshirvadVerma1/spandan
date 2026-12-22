@@ -3,6 +3,9 @@ name: CI
 # Runs the backend + frontend test suites. On pull_request it acts as the merge
 # gate (enable "require status checks" in branch protection once PRs open up).
 # On push to main it is informational only — it never blocks a direct push.
+permissions:
+  contents: read   # least privilege for GITHUB_TOKEN
+
 on:
   push:
     branches: [main]

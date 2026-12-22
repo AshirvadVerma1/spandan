@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react'
+import { countsFromSettings } from '../lib/typeCounts.js'
 import { releaseOneGo, fetchApprovedQuestions, generateWithAI, fetchFeatures, checkAI } from '../lib/oneGoApi.js'
 
 // Teacher wizard:  1 Questions (generate with Gemini or pick existing)  ->  2 Timing  ->  3 Send.
@@ -9,7 +10,7 @@ const field = { width: '100%', padding: '10px 12px', borderRadius: 10, border: '
 const label = { fontSize: 12, fontWeight: 700, color: 'var(--text-secondary)', display: 'block', marginBottom: 4 }
 const LOADING = ['The AI is writing your questions…', 'Checking answers and options…', 'Saving them to your room…']
 
-export default function OneGoDialog({ roomId, onClose, onSent, preselectedIds = null }) {
+export default function OneGoDialog({ roomId, onClose, onSent, preselectedIds = null, settings }) {
   // preselectedIds: a set the teacher already chose (A/B chooser): open on the timing step with those ticked
   const [step, setStep] = useState(preselectedIds?.length ? 1 : 0)
   const [mode, setMode] = useState(preselectedIds?.length ? 'pick' : 'ai')
@@ -18,17 +19,19 @@ export default function OneGoDialog({ roomId, onClose, onSent, preselectedIds = 
   const [providers, setProviders] = useState(null)
   const [ai, setAi] = useState(null)
   const [source, setSource] = useState('')
-  const [num, setNum] = useState(5)
-  const [difficulty, setDifficulty] = useState('medium')
-  const [provider, setProvider] = useState('')
+  // Everything here comes from Room Settings: how many questions of each type, seconds per question, points, difficulty, AI
+  const S = settings || {}
+  const counts = countsFromSettings(S)
+  const num = counts.MCQ + counts.TF + counts.MSQ
+  const difficulty = S.difficulty || 'medium'
+  const [provider, setProvider] = useState(S.questionProvider || '')
   const [genBusy, setGenBusy] = useState(false)
   const [genStage, setGenStage] = useState(0)
   const [genInfo, setGenInfo] = useState(null)
   const [genSec, setGenSec] = useState(0)
   const [newIds, setNewIds] = useState([])
-  const [per, setPer] = useState(20)
-  const [windowMin, setWindowMin] = useState(0)
-  const [lead, setLead] = useState(0)
+  const per = Math.min(300, Math.max(5, Number(S.timeToAnswer) || 30))
+  const lead = 0 // everything starts at once
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [sent, setSent] = useState(null)
@@ -50,15 +53,14 @@ export default function OneGoDialog({ roomId, onClose, onSent, preselectedIds = 
     return () => { clearInterval(t); clearInterval(c) }
   }, [genBusy])
 
-  const minWindow = Math.max(1, Math.ceil((picked.length * Number(per) * 2) / 60))
-  const window_ = windowMin || minWindow + 1   // default: main + retry round fits, plus a minute of slack
+  const windowSec = picked.length * per // the whole poll lasts exactly questions x seconds per question
   const toggle = (id) => setPicked(p => p.includes(id) ? p.filter(x => x !== id) : p.length < 300 ? [...p, id] : p)
   const chosen = useMemo(() => picked.map(id => questions.find(q => q._id === id)).filter(Boolean), [picked, questions])
 
   const generate = async () => {
     setGenBusy(true); setGenStage(0); setError(''); setGenInfo(null)
     try {
-      const r = await generateWithAI({ roomId, sourceText: source, numQuestions: Number(num), difficulty, provider: provider || undefined })
+      const r = await generateWithAI({ roomId, sourceText: source, numQuestions: num, difficulty, provider: provider || undefined, typeCounts: counts, timeToAnswer: per, points: S.points })
       setQuestions(q => [...r.questions, ...q.filter(x => !r.questions.some(n => n._id === x._id))])
       setPicked(r.questions.map(q => q._id).slice(0, 300))
       setNewIds(r.questions.map(q => q._id))
@@ -69,7 +71,7 @@ export default function OneGoDialog({ roomId, onClose, onSent, preselectedIds = 
   const send = async () => {
     setBusy(true); setError('')
     try {
-      const set = await releaseOneGo({ roomId, questionIds: picked, perQuestionSec: Number(per), windowSec: Math.round(Number(window_) * 60), leadSec: Number(lead) })
+      const set = await releaseOneGo({ roomId, questionIds: picked, perQuestionSec: per, windowSec, leadSec: 0 })
       setSent(set); onSent?.(set)
     } catch (e) { setError(e.message === 'one_go_active' ? 'A One Go set is already open in this room. End it first.' : e.message) } finally { setBusy(false) }
   }
@@ -129,23 +131,8 @@ export default function OneGoDialog({ roomId, onClose, onSent, preselectedIds = 
                         </div>
                       </div>
 
-                      <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', alignItems: 'flex-end' }}>
-                        <div>
-                          <span style={label}>How many</span>
-                          <div className="sp-stepper">
-                            <button type="button" aria-label="fewer" disabled={num <= 2} onClick={() => setNum(n => Math.max(2, Number(n) - 1))}>−</button>
-                            <b aria-live="polite">{num}</b>
-                            <button type="button" aria-label="more" disabled={num >= 10} onClick={() => setNum(n => Math.min(10, Number(n) + 1))}>+</button>
-                          </div>
-                        </div>
-                        <div>
-                          <span style={label}>Difficulty</span>
-                          <div className="sp-seg">{['easy', 'medium', 'hard'].map(d => <button key={d} type="button" className={difficulty === d ? 'on' : ''} onClick={() => setDifficulty(d)}>{d[0].toUpperCase() + d.slice(1)}</button>)}</div>
-                        </div>
-                        {providers && providers.length > 1 && (
-                          <div><label style={label} htmlFor="og-ai">AI</label>
-                            <select id="og-ai" style={{ ...field, width: 'auto' }} value={provider} onChange={e => setProvider(e.target.value)}>{providers.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select></div>
-                        )}
+                      <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
+                        From Room Settings: <b>{num} questions</b> ({counts.MCQ} MCQ, {counts.TF} True/False, {counts.MSQ} MSQ) · {difficulty} · {per}s per question
                       </div>
 
                       <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
@@ -166,7 +153,8 @@ export default function OneGoDialog({ roomId, onClose, onSent, preselectedIds = 
                         <div role="status" className="sp-note warn">Switched automatically to <b>{(providers || []).find(p => p.id === genInfo.provider)?.name || genInfo.provider}</b>:
                           {genInfo.tried.map((t, i) => <div key={i} style={{ fontSize: 12.5 }}>• {t.name}: {t.reason}</div>)}</div>
                       )}
-                      {genInfo && !genBusy && <div role="status" className="sp-note ok">✓ <b>{genInfo.n} questions</b> written by {(providers || []).find(p => p.id === genInfo.provider)?.name || genInfo.provider} in {genInfo.sec}s and <b>saved to your room</b>. Tick the ones you want to send.</div>}
+                      {genInfo && !genBusy && <div role="status" className="sp-note ok">✓ <b>{genInfo.n} questions</b> written by {(providers || []).find(p => p.id === genInfo.provider)?.name || genInfo.provider} in {genInfo.sec}s and <b>saved to your room</b>. Tick the ones you want to send, or send them as they are.
+                      <div style={{ marginTop: 8 }}><button type="button" className="sp-btn sp-btn-primary" disabled={picked.length < 2} onClick={() => { setError(''); setStep(2) }}>⚡ Send these now</button></div></div>}
                     </div>
                   )
                 )}
@@ -223,13 +211,9 @@ export default function OneGoDialog({ roomId, onClose, onSent, preselectedIds = 
             )}
 
             {step === 1 && (
-              <div style={{ display: 'grid', gap: 12 }}>
-                <div><label style={label} htmlFor="og-per">Seconds for each question</label><input id="og-per" type="number" min={5} max={300} style={field} value={per} onChange={e => { setPer(e.target.value); setWindowMin(0) }} /></div>
-                <div><label style={label} htmlFor="og-win">Set stays open for (minutes), at least {minWindow}</label>
-                  <input id="og-win" type="number" min={minWindow} max={360} style={field} value={window_} onChange={e => setWindowMin(Number(e.target.value))} /></div>
-                <div><label style={label} htmlFor="og-lead">Start together countdown</label>
-                  <select id="og-lead" style={field} value={lead} onChange={e => setLead(e.target.value)}>{[0, 3, 5, 10, 15, 30].map(n => <option key={n} value={n}>{n === 0 ? 'No countdown (start at once)' : `${n} seconds`}</option>)}</select>
-                  <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 4 }}>Every student sees the same countdown and the first question opens for everyone at the same moment.</div></div>
+              <div style={{ display: 'grid', gap: 8, fontSize: 14 }}>
+                <div><b>{picked.length} questions</b> × <b>{per}s</b> = the poll lasts <b>{windowSec >= 60 ? `${Math.floor(windowSec / 60)} min ${windowSec % 60}s` : `${windowSec}s`}</b>, and starts at once.</div>
+                <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>Time per question and everything else is set in Room Settings.</div>
               </div>
             )}
 
@@ -239,7 +223,7 @@ export default function OneGoDialog({ roomId, onClose, onSent, preselectedIds = 
                 <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginBottom: 12 }}>
                   <div className="sp-stat"><div className="v">{chosen.length}</div><div className="l">Questions</div></div>
                   <div className="sp-stat"><div className="v">{per}s</div><div className="l">Per question</div></div>
-                  <div className="sp-stat"><div className="v">{window_}m</div><div className="l">Open for</div></div>
+                  <div className="sp-stat"><div className="v">{windowSec}s</div><div className="l">Poll lasts</div></div>
                   <div className="sp-stat"><div className="v">{Number(lead) > 0 ? `${lead}s` : 'None'}</div><div className="l">Countdown</div></div>
                 </div>
                 <ol style={{ margin: 0, paddingLeft: 20, fontSize: 14, display: 'grid', gap: 4 }}>{chosen.map(q => <li key={q._id}>{q.question}</li>)}</ol>

@@ -84,6 +84,7 @@ export default function OneGoLivePanel({ setId, onDismiss, onEnded }) {
 
       <div style={{ marginTop: 10 }}>
         <Bar label="Joined" n={r.joined} of={students} />
+        <Bar label="Joined after start" n={st.joinedAfterStart || 0} of={students} tone="#d97706" />
         <Bar label="Started answering" n={r.started} of={students} />
         <Bar label="Finished answering" n={Math.max(r.main_end, r.final || 0, r.submitted)} of={students} />
         <Bar label="Submitted" n={r.submitted} of={students} tone="var(--sp-success)" />

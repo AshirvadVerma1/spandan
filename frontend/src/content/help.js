@@ -79,7 +79,7 @@ export const HELP_SECTIONS = [
     body: [
       'This is your control room during a session. Top row: the room Code with Copy, the live Participants count, then Paste & Generate, Create Q, the bell (chime on/off for this device), Settings and End Room.',
       'Below: the green microphone (Start Recording) in Normal mode, or the embedded video with "Start Session (share this tab\'s audio)" in Video mode; the Current Segment Transcription panel with Generate Q; Session Questions (everything asked so far); and the live Leaderboard.',
-      'The small summary under the microphone (Provider, Time/Answer, Points, Segment Time, Questions per option, Difficulty) shows your current settings at a glance.',
+      'The small summary under the microphone (Provider, Time/Answer, Points, Segment Time, Questions/Segment, Difficulty) shows your current settings at a glance.',
       'Adjust Settings before you start recording. End Room closes the session for everyone and compiles the results.',
     ],
   },
@@ -88,8 +88,9 @@ export const HELP_SECTIONS = [
     routes: [],
     body: [
       'Segment Time — how long each lecture/video segment runs before questions are generated from it (any whole number of minutes from 1 to 15; default 2). Shorter segments = more frequent polls.',
+      'Questions / Segment — how many questions to generate each segment (1 to 10; default 2).',
       'Difficulty Level — easy, medium, or hard (default medium).',
-      'Number of Questions — how many MCQ, True/False and MSQ questions Option A and Option B each get (1 to 10 in total; default 2 True/False).',
+      'Question Type Mix — the percentage split across MCQ (one correct answer), True/False, and MSQ (multiple correct answers); applied when generating 4+ questions. The three must add up to 100% (default: 100% True/False).',
       'Time to Answer (TTA) — seconds students get per poll (0 to 300; default 30).',
       'Points per Question — maximum points for a correct answer (1 to 500; default 100). Faster correct answers earn more.',
       'Question Generator — the AI engine used to write questions (a default is preselected).',

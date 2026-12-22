@@ -15,6 +15,9 @@ name: Deploy to DigitalOcean (manual)
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   deploy:
     name: SSH Deploy (DO Droplet)
@@ -38,7 +41,7 @@ jobs:
 
             build_and_reload() {
               echo "==> Installing dependencies (workspaces)..."
-              npm install --no-audit --no-fund
+              npm ci --no-audit --no-fund
               echo "==> Building frontend..."
               npm run build
               echo "==> Reloading pm2 processes (GIT_SHA=$(git rev-parse --short HEAD))..."

@@ -23,7 +23,8 @@ Final Submit  -> ALL answers in ONE request
 ## Kept from the earlier work
 Feature flags, /api/health + /api/health/ready, graceful shutdown, CI contract job, health-checked deploy with rollback (docs/RELEASE.md), the answer queue + backpressure + client retry (ANSWER_QUEUE), shared scoring (services/scoring.js).
 
-
+## Removed
+Block mode (timed one-by-one blocks, same-time open, order lock), the offline outbox / late-sync window, BLOCK_MODE / OFFLINE_SYNC / BLOCK_MODE_ROOMS flags.
 
 ## Dev fix
 vite.config.js proxies /api and /socket.io (and the /spandan/... forms) to http://localhost:7001 (VITE_PROXY_TARGET to change); socketStore builds its path from VITE_BASE_PATH. Local dev: `VITE_BASE_PATH=` (empty).

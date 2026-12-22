@@ -148,13 +148,23 @@ router.post('/accept-terms', authenticateAllowPendingTerms, async (req, res) => 
 // whether an email is registered) with no callers. Email availability is covered by POST /register
 // (returns "email already registered") and the OTP signup flow.
 
+const forgotHits = new Map() // email -> [timestamps]
 // Forgot password - send reset email
 router.post('/forgot-password', async (req, res) => {
   try {
     const { email } = req.body
     
-    if (!email) {
+    if (!email || typeof email !== 'string' || email.length > 254) {
       return res.status(400).json({ error: 'Email is required' })
+    }
+    // Per-email cooldown (3 mails/hour) so one victim's inbox can't be mail-bombed (audit #6).
+    // Same generic reply either way -> no user enumeration.
+    {
+      const k = email.toLowerCase(), now = Date.now()
+      const hits = (forgotHits.get(k) || []).filter((t) => now - t < 3600000)
+      if (hits.length >= 3) return res.json({ message: 'If an account exists with this email, a reset link has been sent.' })
+      hits.push(now); forgotHits.set(k, hits)
+      if (forgotHits.size > 50000) forgotHits.clear()
     }
     
     // Check if user exists
@@ -186,7 +196,7 @@ router.post('/reset-password', async (req, res) => {
   try {
     const { token, password } = req.body
     
-    if (!token || !password) {
+    if (typeof token !== 'string' || typeof password !== 'string' || !token || !password || password.length > 128) {
       return res.status(400).json({ error: 'Token and new password are required' })
     }
     
@@ -199,7 +209,7 @@ router.post('/reset-password', async (req, res) => {
     
     res.json({ message: 'Password has been reset successfully. You can now login with your new password.' })
   } catch (error) {
-    res.status(400).json({ error: error.message || 'Invalid or expired token' })
+    res.status(400).json({ error: 'Invalid or expired token' })
   }
 })
 

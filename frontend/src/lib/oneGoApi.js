@@ -27,7 +27,9 @@ export async function fetchFeatures() {
 // { disabled } | { notModified, sample } | { set, etag, sample }. Throws on a network failure.
 export async function fetchCurrentSet(roomId, etag) {
   const t0 = Date.now()
-  const res = await fetch(`${API_URL}/one-go/current?roomId=${encodeURIComponent(roomId)}`, { headers: { ...authHeaders(), ...(etag ? { 'If-None-Match': etag } : {}) } })
+  // no-store: a reopened page must never get the browser's cached copy, whose serverTime is from before the student
+  // left (that set the clock back by exactly the time away, so the timer did not lose it)
+  const res = await fetch(`${API_URL}/one-go/current?roomId=${encodeURIComponent(roomId)}`, { cache: 'no-store', headers: { ...authHeaders(), ...(etag ? { 'If-None-Match': etag } : {}) } })
   const t1 = Date.now()
   const headerTime = Number(res.headers.get('X-Server-Time'))
   if (res.status === 404) return { disabled: true }
@@ -35,7 +37,8 @@ export async function fetchCurrentSet(roomId, etag) {
   if (!res.ok) throw new Error(`one-go fetch failed: ${res.status}`)
   const data = await safeJson(res)
   if (!data) throw new Error('one-go fetch returned no JSON')
-  const serverTime = Number.isFinite(data.serverTime) ? data.serverTime : headerTime
+  // the header is refreshed even when a cache re-validates an old body, so it comes first
+  const serverTime = headerTime > 0 ? headerTime : data.serverTime
   return { set: data.set, etag: res.headers.get('ETag'), sample: { rtt: t1 - t0, offset: computeOffset(t0, serverTime, t1) } }
 }
 
@@ -70,11 +73,30 @@ export async function fetchApprovedQuestions(roomId) {
 
 // Teacher: generate questions with AI (Gemini = provider "google"). They are SAVED as approved questions of
 // the room; the teacher then picks and sends. Can take several seconds, so the UI shows progress.
-export async function generateWithAI({ roomId, sourceText, numQuestions, difficulty, provider }) {
-  const res = await fetch(`${API_URL}/one-go/generate`, { method: 'POST', headers: authHeaders(), body: JSON.stringify({ roomId, sourceText, numQuestions, difficulty, provider }) })
+export async function generateWithAI({ roomId, sourceText, numQuestions, difficulty, provider, typeCounts, timeToAnswer, points }, { pollMs = 1500, maxWaitMs = 4 * 60 * 1000 } = {}) {
+  const NET = 'Could not reach the server. Check your internet and that the backend is running, then try again.'
+  let res
+  try { res = await fetch(`${API_URL}/one-go/generate`, { method: 'POST', headers: authHeaders(), body: JSON.stringify({ roomId, sourceText, numQuestions, difficulty, provider, typeCounts, timeToAnswer, points }) }) }
+  catch { throw new Error(NET) }
   const data = (await safeJson(res)) || {}
   if (!res.ok) throw new Error(data.error || `Generation failed (${res.status})`)
-  return data // { provider, ms, questions }
+  if (!data.jobId) return data // older backend: questions came back in this same response
+
+  // The backend works in the background; ask for the result until it is ready. One short request at a time,
+  // and a network blip while waiting does not lose the job (the questions are saved on the server anyway).
+  const start = Date.now()
+  let netFails = 0
+  while (Date.now() - start < maxWaitMs) {
+    await new Promise(r => setTimeout(r, pollMs))
+    let r, d
+    try { r = await fetch(`${API_URL}/one-go/generate/${encodeURIComponent(data.jobId)}`, { headers: authHeaders() }); d = (await safeJson(r)) || {}; netFails = 0 }
+    catch { if (++netFails >= 8) throw new Error(NET); continue }
+    if (r.status === 404) throw new Error('The generation was lost (the server may have restarted). Open "Pick existing" to see if the questions were saved, or press Try again.')
+    if (!r.ok) { if (r.status >= 500 && ++netFails < 8) continue; throw new Error(d.error || `Generation failed (${r.status})`) }
+    if (d.status === 'done') return d // { provider, model, tried, ms, questions }
+    if (d.status === 'failed') throw new Error(d.error || 'Failed to generate questions')
+  }
+  throw new Error('The AI is taking too long. Please try again in a moment.')
 }
 
 // Teacher live monitor.

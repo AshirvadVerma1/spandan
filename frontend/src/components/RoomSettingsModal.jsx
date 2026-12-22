@@ -2,7 +2,6 @@ import React, { useState, useEffect } from 'react'
 import { getAIProviders } from '../services/questionService'
 import { Settings, X } from 'lucide-react'
 import { Ico } from './icons'
-import { countsFromSettings, MAX_PER_TYPE, MAX_TOTAL } from '../lib/typeCounts'
 
 const DIFFICULTY_LEVELS = ['easy', 'medium', 'hard']
 // Segment Time is a free whole-minute input, 1–15 min (was a fixed 1/2/3/5/10/15/20/30 button list).
@@ -23,7 +22,7 @@ function RoomSettingsModal({ isOpen, onClose, settings, onSave }) {
   useEffect(() => {
     if (isOpen) {
       // Clamp on open so a room saved under the old list (e.g. 20 or 30 min) shows an in-range value.
-      setLocalSettings({ ...settings, segmentTime: clampSegmentTime(settings?.segmentTime), questionTypeMix: countsFromSettings(settings) })
+      setLocalSettings({ ...settings, segmentTime: clampSegmentTime(settings?.segmentTime) })
       loadProviders()
     }
   }, [isOpen, settings])
@@ -41,11 +40,8 @@ function RoomSettingsModal({ isOpen, onClose, settings, onSave }) {
     setLoadingProviders(false)
   }
 
-  const mix = localSettings.questionTypeMix || {}
-  const totalQuestions = (mix.MCQ || 0) + (mix.TF || 0) + (mix.MSQ || 0)
-
   const handleSave = () => {
-    onSave({ ...localSettings, questionsPerSegment: totalQuestions })
+    onSave(localSettings)
     onClose()
   }
 
@@ -154,6 +150,71 @@ function RoomSettingsModal({ isOpen, onClose, settings, onSave }) {
           </p>
         </div>
 
+        {/* Questions per Segment */}
+        <div style={{ marginBottom: '20px' }}>
+          <label style={{
+            display: 'block',
+            marginBottom: '8px',
+            fontSize: '14px',
+            fontWeight: '500',
+            color: 'var(--text-primary)'
+          }}>
+            Questions / Segment
+          </label>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+            <button
+              onClick={() => setLocalSettings(prev => ({ 
+                ...prev, 
+                questionsPerSegment: Math.max(1, (prev.questionsPerSegment || 2) - 1)
+              }))}
+              style={{
+                width: '36px',
+                height: '36px',
+                borderRadius: '8px',
+                border: '1px solid var(--border-color)',
+                background: 'var(--bg-primary)',
+                color: 'var(--text-primary)',
+                cursor: 'pointer',
+                fontSize: '18px',
+                fontWeight: '600'
+              }}
+            >
+              −
+            </button>
+            <span style={{
+              fontSize: '24px',
+              fontWeight: '600',
+              color: 'var(--text-primary)',
+              minWidth: '40px',
+              textAlign: 'center'
+            }}>
+              {localSettings.questionsPerSegment || 2}
+            </span>
+            <button
+              onClick={() => setLocalSettings(prev => ({ 
+                ...prev, 
+                questionsPerSegment: Math.min(10, (prev.questionsPerSegment || 2) + 1)
+              }))}
+              style={{
+                width: '36px',
+                height: '36px',
+                borderRadius: '8px',
+                border: '1px solid var(--border-color)',
+                background: 'var(--bg-primary)',
+                color: 'var(--text-primary)',
+                cursor: 'pointer',
+                fontSize: '18px',
+                fontWeight: '600'
+              }}
+            >
+              +
+            </button>
+          </div>
+          <p style={{ margin: '8px 0 0', fontSize: '12px', color: 'var(--text-secondary)' }}>
+            Number of questions to generate per segment
+          </p>
+        </div>
+
         {/* Difficulty Level */}
         <div style={{ marginBottom: '20px' }}>
           <label style={{
@@ -237,7 +298,7 @@ function RoomSettingsModal({ isOpen, onClose, settings, onSave }) {
             fontWeight: '500',
             color: 'var(--text-primary)'
           }}>
-            Number of Questions
+            Question Type Distribution
           </label>
           <div style={{ display: 'flex', gap: '16px' }}>
             {['MCQ', 'TF', 'MSQ'].map(type => (
@@ -248,16 +309,16 @@ function RoomSettingsModal({ isOpen, onClose, settings, onSave }) {
                 <input
                   type="number"
                   min="0"
-                  max={MAX_PER_TYPE}
-                  aria-label={`${type} questions`}
-                  value={mix[type] ?? 0}
-                  onFocus={(e) => e.target.select()}
-                  onChange={(e) => {
-                    const typed = Math.max(0, parseInt(e.target.value, 10) || 0)
-                    setLocalSettings(prev => {
-                      return { ...prev, questionTypeMix: { ...prev.questionTypeMix, [type]: Math.min(typed, MAX_PER_TYPE) } }
-                    })
-                  }}
+                  max="100"
+                  value={localSettings.questionTypeMix?.[type] ??
+                    (type === 'MCQ' ? 0 : type === 'TF' ? 100 : 0)}
+                  onChange={(e) => setLocalSettings(prev => ({
+                    ...prev,
+                    questionTypeMix: {
+                      ...(prev.questionTypeMix || { MCQ: 0, TF: 100, MSQ: 0 }),
+                      [type]: parseInt(e.target.value) || 0
+                    }
+                  }))}
                   style={{
                     width: '100%',
                     padding: '8px 12px',
@@ -272,7 +333,7 @@ function RoomSettingsModal({ isOpen, onClose, settings, onSave }) {
             ))}
           </div>
           <p style={{ margin: '8px 0 0', fontSize: '12px', color: 'var(--text-secondary)' }}>
-            Option A and Option B each get exactly these: {totalQuestions} in total (each type up to {MAX_PER_TYPE}, total up to {MAX_TOTAL})
+            Percentages for question types when generating 4+ questions
           </p>
         </div>
 
@@ -490,7 +551,6 @@ function RoomSettingsModal({ isOpen, onClose, settings, onSave }) {
         {/* Save Button */}
         <button
           onClick={handleSave}
-          disabled={totalQuestions < 1}
           style={{
             width: '100%',
             padding: '12px',
